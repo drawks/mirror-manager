@@ -1,7 +1,26 @@
+rust-proxmox-offline-mirror (0.7.2) trixie; urgency=medium
+
+  * wizard: add support for adding trixie repositories interactively.
+
+  * document the setup process for trixie installs and update the keyring
+    hashes.
+
+  * wizard: switch to .pgp file ending for Debian keyring files.
+
+  * wizard: use keyring file from newer /usr/share/keyring location over the
+    legacy /etc backed one.
+
+  * wizard: drop buster releases and ceph Luminous and Nautilus from
+    repositories that can be setup interactively – they are EOL and the Debian
+    upstream repositories got archived. One can still add such repositories
+    manually outside of the wizard.
+
+ -- Proxmox Support Team <support@proxmox.com>  Tue, 16 Sep 2025 16:20:54 +0200
+
 rust-proxmox-offline-mirror (0.7.1) trixie; urgency=medium
 
   * fix #6673: re-build with newer proxmox-apt crate to fix mirroring
-    trixie security repo
+    trixie security repo.
 
  -- Proxmox Support Team <support@proxmox.com>  Wed, 27 Aug 2025 23:57:31 +0200
 
