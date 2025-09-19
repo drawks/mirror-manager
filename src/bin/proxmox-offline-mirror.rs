@@ -54,7 +54,7 @@ enum Release {
 
 impl Release {
     fn proxmox_key_path(&self) -> String {
-        if self >= &Release::Trixie {
+        if self >= &Release::Bookworm {
             format!("/usr/share/keyrings/proxmox-release-{self}.gpg")
         } else {
             "/etc/apt/trusted.gpg.d/proxmox-release-bullseye.gpg".to_string()
