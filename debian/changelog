@@ -1,3 +1,14 @@
+rust-proxmox-offline-mirror (0.7.3) trixie; urgency=medium
+
+  * wizard: fix regression with key path selection for Bookworm releases.
+
+  * proxmox-offline-mirror-helper cli: add support to use an HTTP(s) URL
+    (medium) for offline key activation.
+
+  * docs: add section for activating key over HTTP(s).
+
+ -- Proxmox Support Team <support@proxmox.com>  Mon, 27 Oct 2025 19:59:16 +0100
+
 rust-proxmox-offline-mirror (0.7.2) trixie; urgency=medium
 
   * wizard: add support for adding trixie repositories interactively.
