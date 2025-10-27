@@ -18,6 +18,8 @@ use crate::mirror::pool;
 use crate::pool::Pool;
 use crate::types::{Diff, SNAPSHOT_REGEX, Snapshot};
 
+pub const MIRROR_STATE_FILE: &'static str = ".mirror-state";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 /// Information about a mirror on the medium.
@@ -107,8 +109,8 @@ fn get_mirror_state(config: &MediaConfig, state: &MediumState) -> MediumMirrorSt
 
 // Helper to lock medium
 fn lock(base: &Path) -> Result<ConfigLockGuard, Error> {
-    let mut lockfile = base.to_path_buf();
-    lockfile.push("mirror-state");
+    let lockfile = MIRROR_STATE_FILE.trim_start_matches('.'); // leading . is added by lock_config
+    let lockfile = base.to_path_buf().join(lockfile);
     let lockfile = lockfile
         .to_str()
         .ok_or_else(|| format_err!("Couldn't convert lockfile path {lockfile:?})"))?;
@@ -117,7 +119,7 @@ fn lock(base: &Path) -> Result<ConfigLockGuard, Error> {
 
 // Helper to get statefile path
 fn statefile(base: &Path) -> PathBuf {
-    base.to_path_buf().join(".mirror-state")
+    base.to_path_buf().join(MIRROR_STATE_FILE)
 }
 
 // Helper to load statefile

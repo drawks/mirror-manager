@@ -17,6 +17,7 @@ use proxmox_offline_mirror::config::{MediaConfig, MirrorConfig, SkipConfig, save
 use proxmox_offline_mirror::helpers::tty::{
     read_bool_from_tty, read_selection_from_tty, read_string_from_tty,
 };
+use proxmox_offline_mirror::medium::MIRROR_STATE_FILE;
 use proxmox_offline_mirror::mirror;
 use proxmox_offline_mirror::types::{MEDIA_ID_SCHEMA, MIRROR_ID_SCHEMA};
 
@@ -531,8 +532,7 @@ fn action_add_medium(config: &SectionConfigData) -> Result<MediaConfig, Error> {
         if !mountpoint.exists() {
             eprintln!("Path doesn't exist.");
         } else {
-            let mut statefile = mountpoint.to_path_buf();
-            statefile.push(".mirror-state");
+            let statefile = mountpoint.to_path_buf().join(MIRROR_STATE_FILE);
             if !statefile.exists()
                 || read_bool_from_tty(
                     &format!("Found existing statefile at {statefile:?} - proceed?"),

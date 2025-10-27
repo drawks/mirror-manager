@@ -24,11 +24,11 @@ use proxmox_offline_mirror::helpers::http;
 use proxmox_offline_mirror::helpers::tty::{
     read_bool_from_tty, read_selection_from_tty, read_string_from_tty,
 };
-use proxmox_offline_mirror::medium::{self, MediumState, generate_repo_snippet};
+use proxmox_offline_mirror::medium::{self, MIRROR_STATE_FILE, MediumState, generate_repo_snippet};
 
 fn load_mirror_state(source: &str) -> Result<MediumState, Error> {
     let raw = if source.starts_with("http://") || source.starts_with("https://") {
-        let state_url = format!("{}/.mirror-state", source.trim_end_matches('/'));
+        let state_url = format!("{}/{MIRROR_STATE_FILE}", source.trim_end_matches('/'));
 
         let response = http::client()?.get(&state_url, None)?;
         if !response.status().is_success() {
@@ -46,8 +46,7 @@ fn load_mirror_state(source: &str) -> Result<MediumState, Error> {
             bail!("Medium mountpoint doesn't exist.");
         }
 
-        let mut statefile = mountpoint.to_path_buf();
-        statefile.push(".mirror-state");
+        let statefile = mountpoint.to_path_buf().join(MIRROR_STATE_FILE);
 
         file_get_contents(&statefile)?
     };
@@ -105,8 +104,7 @@ async fn setup(_param: Value) -> Result<(), Error> {
         bail!("Medium mountpoint doesn't exist.");
     }
 
-    let mut statefile = mountpoint.to_path_buf();
-    statefile.push(".mirror-state");
+    let statefile = mountpoint.to_path_buf().join(MIRROR_STATE_FILE);
 
     println!("Loading state from {statefile:?}..");
     let raw = file_get_contents(&statefile)?;
@@ -387,8 +385,7 @@ async fn status(mountpoint: String, param: Value) -> Result<(), Error> {
         bail!("Medium mountpoint doesn't exist.");
     }
 
-    let mut statefile = mountpoint.to_path_buf();
-    statefile.push(".mirror-state");
+    let statefile = mountpoint.to_path_buf().join(MIRROR_STATE_FILE);
 
     let raw = file_get_contents(&statefile)?;
     let state: MediumState = serde_json::from_slice(&raw)?;
