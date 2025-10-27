@@ -26,6 +26,15 @@ use proxmox_offline_mirror::helpers::tty::{
 };
 use proxmox_offline_mirror::medium::{self, MIRROR_STATE_FILE, MediumState, generate_repo_snippet};
 
+/// Converts a string slice to a Path, if it exists, otherwise returns an error result.
+fn mountpoint_to_path_exists<'a>(mountpoint: &'a str) -> Result<&'a Path, Error> {
+    let mountpoint = Path::new(mountpoint);
+    if !mountpoint.exists() {
+        bail!("Medium mountpoint doesn't exist.");
+    }
+    Ok(mountpoint)
+}
+
 fn load_mirror_state(source: &str) -> Result<MediumState, Error> {
     let raw = if source.starts_with("http://") || source.starts_with("https://") {
         let state_url = format!("{}/{MIRROR_STATE_FILE}", source.trim_end_matches('/'));
@@ -41,12 +50,9 @@ fn load_mirror_state(source: &str) -> Result<MediumState, Error> {
 
         response.into_body()
     } else {
-        let mountpoint = Path::new(source);
-        if !mountpoint.exists() {
-            bail!("Medium mountpoint doesn't exist.");
-        }
-
-        let statefile = mountpoint.to_path_buf().join(MIRROR_STATE_FILE);
+        let statefile = mountpoint_to_path_exists(source)?
+            .to_path_buf()
+            .join(MIRROR_STATE_FILE);
 
         file_get_contents(&statefile)?
     };
@@ -99,10 +105,7 @@ async fn setup(_param: Value) -> Result<(), Error> {
     }
 
     let mountpoint = read_string_from_tty("Path to medium mountpoint", None)?;
-    let mountpoint = Path::new(&mountpoint);
-    if !mountpoint.exists() {
-        bail!("Medium mountpoint doesn't exist.");
-    }
+    let mountpoint = mountpoint_to_path_exists(&mountpoint)?;
 
     let statefile = mountpoint.to_path_buf().join(MIRROR_STATE_FILE);
 
@@ -380,11 +383,7 @@ async fn setup_offline_key(
 async fn status(mountpoint: String, param: Value) -> Result<(), Error> {
     let output_format = get_output_format(&param);
 
-    let mountpoint = Path::new(&mountpoint);
-    if !mountpoint.exists() {
-        bail!("Medium mountpoint doesn't exist.");
-    }
-
+    let mountpoint = mountpoint_to_path_exists(&mountpoint)?;
     let statefile = mountpoint.to_path_buf().join(MIRROR_STATE_FILE);
 
     let raw = file_get_contents(&statefile)?;
