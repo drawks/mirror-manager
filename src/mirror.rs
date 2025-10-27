@@ -8,11 +8,12 @@ use flate2::bufread::GzDecoder;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use nix::libc;
 
-use proxmox_http::{HttpClient, HttpOptions, ProxyConfig, client::sync::Client};
+use proxmox_http::{HttpClient, client::sync::Client};
 use proxmox_schema::{ApiType, Schema};
 use proxmox_sys::fs::file_get_contents;
 
 use crate::config::{MirrorConfig, SkipConfig, SubscriptionKey, WeakCryptoConfig};
+use crate::helpers::http;
 use crate::pool::Pool;
 use crate::types::{Diff, SNAPSHOT_REGEX, Snapshot};
 use crate::{FetchResult, Progress, convert_repo_line};
@@ -59,16 +60,6 @@ impl TryInto<ParsedMirrorConfig> for MirrorConfig {
 
         let key = file_get_contents(Path::new(&self.key_path))?;
 
-        let options = HttpOptions {
-            user_agent: Some(
-                concat!("proxmox-offline-mirror/", env!("CARGO_PKG_VERSION")).to_string(),
-            ),
-            proxy_config: ProxyConfig::from_proxy_env()?,
-            ..Default::default()
-        }; // TODO actually read version ;)
-
-        let client = Client::new(options);
-
         let weak_crypto = match self.weak_crypto {
             Some(property_string) => {
                 let value = (WeakCryptoConfig::API_SCHEMA as Schema)
@@ -86,7 +77,7 @@ impl TryInto<ParsedMirrorConfig> for MirrorConfig {
             verify: self.verify,
             sync: self.sync,
             auth: None,
-            client,
+            client: http::client()?,
             ignore_errors: self.ignore_errors,
             skip: self.skip,
             weak_crypto,

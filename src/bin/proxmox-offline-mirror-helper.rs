@@ -5,8 +5,7 @@ use std::{collections::HashMap, path::Path};
 
 use anyhow::{Error, bail, format_err};
 
-use proxmox_http::client::sync::Client;
-use proxmox_http::{HttpClient, HttpOptions, ProxyConfig};
+use proxmox_http::HttpClient;
 use proxmox_offline_mirror::types::Snapshot;
 use proxmox_subscription::{ProductType, SubscriptionInfo};
 use proxmox_sys::command::run_command;
@@ -21,6 +20,7 @@ use proxmox_router::cli::{
 };
 use proxmox_schema::{api, param_bail};
 
+use proxmox_offline_mirror::helpers::http;
 use proxmox_offline_mirror::helpers::tty::{
     read_bool_from_tty, read_selection_from_tty, read_string_from_tty,
 };
@@ -30,16 +30,7 @@ fn load_mirror_state(source: &str) -> Result<MediumState, Error> {
     let raw = if source.starts_with("http://") || source.starts_with("https://") {
         let state_url = format!("{}/.mirror-state", source.trim_end_matches('/'));
 
-        let options = HttpOptions {
-            user_agent: Some(
-                concat!("proxmox-offline-mirror-helper/", env!("CARGO_PKG_VERSION")).to_string(),
-            ),
-            proxy_config: ProxyConfig::from_proxy_env()?,
-            ..Default::default()
-        };
-        let client = Client::new(options);
-
-        let response = client.get(&state_url, None)?;
+        let response = http::client()?.get(&state_url, None)?;
         if !response.status().is_success() {
             bail!(
                 "Failed to download mirror state from {}: {}",
