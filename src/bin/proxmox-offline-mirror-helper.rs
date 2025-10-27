@@ -27,7 +27,7 @@ use proxmox_offline_mirror::helpers::tty::{
 use proxmox_offline_mirror::medium::{self, MediumState, generate_repo_snippet};
 
 fn load_mirror_state(source: &str) -> Result<MediumState, Error> {
-    if source.starts_with("http://") || source.starts_with("https://") {
+    let raw = if source.starts_with("http://") || source.starts_with("https://") {
         let state_url = format!("{}/.mirror-state", source.trim_end_matches('/'));
 
         let options = HttpOptions {
@@ -48,8 +48,7 @@ fn load_mirror_state(source: &str) -> Result<MediumState, Error> {
             );
         }
 
-        let body: Vec<u8> = response.into_body();
-        serde_json::from_slice(&body).map_err(Error::from)
+        response.into_body()
     } else {
         let mountpoint = Path::new(source);
         if !mountpoint.exists() {
@@ -59,9 +58,10 @@ fn load_mirror_state(source: &str) -> Result<MediumState, Error> {
         let mut statefile = mountpoint.to_path_buf();
         statefile.push(".mirror-state");
 
-        let raw = file_get_contents(&statefile)?;
-        serde_json::from_slice(&raw).map_err(Error::from)
-    }
+        file_get_contents(&statefile)?
+    };
+
+    serde_json::from_slice(&raw).map_err(Error::from)
 }
 
 fn set_subscription_key(
