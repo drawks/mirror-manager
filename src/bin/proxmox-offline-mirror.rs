@@ -13,14 +13,12 @@ use proxmox_schema::api;
 use proxmox_section_config::SectionConfigData;
 use proxmox_subscription::ProductType;
 
+use proxmox_offline_mirror::config::{MediaConfig, MirrorConfig, SkipConfig, save_config};
 use proxmox_offline_mirror::helpers::tty::{
     read_bool_from_tty, read_selection_from_tty, read_string_from_tty,
 };
-use proxmox_offline_mirror::{
-    config::{MediaConfig, MirrorConfig, SkipConfig, save_config},
-    mirror,
-    types::{MEDIA_ID_SCHEMA, MIRROR_ID_SCHEMA},
-};
+use proxmox_offline_mirror::mirror;
+use proxmox_offline_mirror::types::{MEDIA_ID_SCHEMA, MIRROR_ID_SCHEMA};
 
 mod proxmox_offline_mirror_cmds;
 use proxmox_offline_mirror_cmds::*;

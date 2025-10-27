@@ -1,11 +1,9 @@
-use std::{
-    cmp::max,
-    collections::{HashMap, hash_map::Entry},
-    fs::{File, Metadata, hard_link},
-    ops::Deref,
-    os::linux::fs::MetadataExt,
-    path::{Path, PathBuf},
-};
+use std::cmp::max;
+use std::collections::{HashMap, hash_map::Entry};
+use std::fs::{File, Metadata, hard_link};
+use std::ops::Deref;
+use std::os::linux::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Error, bail, format_err};
 use nix::unistd;

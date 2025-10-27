@@ -8,17 +8,17 @@
 //! - intelligent fetching only those files of a repository that have changed since the last mirroring operation
 //! - syncing to external media
 
-use std::{
-    fmt::Display,
-    ops::{Add, AddAssign},
-    path::Path,
-};
+use std::fmt::Display;
+use std::ops::{Add, AddAssign};
+use std::path::Path;
 
 use anyhow::{Error, format_err};
-use medium::MirrorInfo;
+
 use proxmox_apt::repositories::{APTRepositoryFileImpl, APTRepositoryImpl};
 use proxmox_apt_api_types::{APTRepository, APTRepositoryFile, APTRepositoryFileType};
-use types::Snapshot;
+
+use crate::medium::MirrorInfo;
+use crate::types::Snapshot;
 
 /// Main configuration file containing definitions of mirrors, external media and subscription keys.
 pub mod config;

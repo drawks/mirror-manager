@@ -3,10 +3,8 @@ use anyhow::{Error, bail, format_err};
 use proxmox_http::client::sync::Client;
 use proxmox_http::{HttpClient, HttpOptions, ProxyConfig};
 use proxmox_subscription::SubscriptionStatus;
-use proxmox_subscription::{
-    ProductType, SubscriptionInfo,
-    sign::{SignRequest, SignedResponse},
-};
+use proxmox_subscription::sign::{SignRequest, SignedResponse};
+use proxmox_subscription::{ProductType, SubscriptionInfo};
 
 use crate::config::SubscriptionKey;
 

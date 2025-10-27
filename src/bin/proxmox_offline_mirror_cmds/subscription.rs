@@ -1,15 +1,11 @@
-use anyhow::{Error, bail, format_err};
-
-use serde::Serialize;
-use serde_json::Value;
 use std::convert::TryFrom;
 
-use proxmox_offline_mirror::{
-    config::{SubscriptionKey, SubscriptionKeyUpdater},
-    subscription::{extract_mirror_key, refresh_mirror_key, refresh_offline_keys},
-    types::PROXMOX_SUBSCRIPTION_KEY_SCHEMA,
-};
-use proxmox_subscription::{ProductType, SubscriptionStatus, files::DEFAULT_SIGNING_KEY};
+use anyhow::{Error, bail, format_err};
+use serde::Serialize;
+use serde_json::Value;
+
+use proxmox_subscription::files::DEFAULT_SIGNING_KEY;
+use proxmox_subscription::{ProductType, SubscriptionStatus};
 use proxmox_sys::fs::file_get_contents;
 use proxmox_time::epoch_to_rfc3339_utc;
 
@@ -18,6 +14,12 @@ use proxmox_router::cli::{
     default_table_format_options, format_and_print_result_full, get_output_format,
 };
 use proxmox_schema::{ApiType, ArraySchema, ReturnType, api, param_bail};
+
+use proxmox_offline_mirror::config::{SubscriptionKey, SubscriptionKeyUpdater};
+use proxmox_offline_mirror::subscription::{
+    extract_mirror_key, refresh_mirror_key, refresh_offline_keys,
+};
+use proxmox_offline_mirror::types::PROXMOX_SUBSCRIPTION_KEY_SCHEMA;
 
 use super::get_config_path;
 

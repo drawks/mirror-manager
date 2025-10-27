@@ -1,24 +1,20 @@
-use anyhow::{Error, bail, format_err};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
 
-use proxmox_section_config::SectionConfigData;
-use proxmox_subscription::SubscriptionStatus;
+use anyhow::{Error, bail, format_err};
 use serde_json::Value;
-use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    path::PathBuf,
-};
 
 use proxmox_router::cli::{
     CliCommand, CliCommandMap, CommandLineInterface, OUTPUT_FORMAT, format_and_print_result,
     get_output_format,
 };
 use proxmox_schema::api;
+use proxmox_section_config::SectionConfigData;
+use proxmox_subscription::SubscriptionStatus;
 
-use proxmox_offline_mirror::{
-    config::{MirrorConfig, SubscriptionKey},
-    mirror,
-    types::{MIRROR_ID_SCHEMA, Snapshot},
-};
+use proxmox_offline_mirror::config::{MirrorConfig, SubscriptionKey};
+use proxmox_offline_mirror::mirror;
+use proxmox_offline_mirror::types::{MIRROR_ID_SCHEMA, Snapshot};
 
 use super::get_config_path;
 

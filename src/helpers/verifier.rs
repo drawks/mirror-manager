@@ -1,19 +1,15 @@
-use anyhow::{Error, bail, format_err};
-
-use sequoia_openpgp::{
-    Cert, KeyHandle,
-    cert::CertParser,
-    parse::{
-        PacketParser, PacketParserResult, Parse,
-        stream::{
-            DetachedVerifierBuilder, MessageLayer, MessageStructure, VerificationError,
-            VerificationHelper, VerifierBuilder,
-        },
-    },
-    policy::StandardPolicy,
-    types::HashAlgorithm,
-};
 use std::io;
+
+use anyhow::{Error, bail, format_err};
+use sequoia_openpgp::cert::CertParser;
+use sequoia_openpgp::parse::stream::{
+    DetachedVerifierBuilder, MessageLayer, MessageStructure, VerificationError, VerificationHelper,
+    VerifierBuilder,
+};
+use sequoia_openpgp::parse::{PacketParser, PacketParserResult, Parse};
+use sequoia_openpgp::policy::StandardPolicy;
+use sequoia_openpgp::types::HashAlgorithm;
+use sequoia_openpgp::{Cert, KeyHandle};
 
 use crate::config::WeakCryptoConfig;
 

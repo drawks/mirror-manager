@@ -9,13 +9,11 @@ use proxmox_section_config::SectionConfigData;
 use proxmox_subscription::{ProductType, SubscriptionInfo};
 use proxmox_time::epoch_to_rfc3339_utc;
 
-use proxmox_offline_mirror::{
-    config::{MediaConfig, MirrorConfig, SubscriptionKey},
-    generate_repo_file_line,
-    medium::{self},
-    mirror,
-    types::{MEDIA_ID_SCHEMA, Snapshot},
-};
+use proxmox_offline_mirror::config::{MediaConfig, MirrorConfig, SubscriptionKey};
+use proxmox_offline_mirror::generate_repo_file_line;
+use proxmox_offline_mirror::medium::{self};
+use proxmox_offline_mirror::mirror;
+use proxmox_offline_mirror::types::{MEDIA_ID_SCHEMA, Snapshot};
 
 use super::get_config_path;
 

@@ -1,4 +1,6 @@
-use std::{fmt::Display, path::PathBuf, str::FromStr};
+use std::fmt::Display;
+use std::path::PathBuf;
+use std::str::FromStr;
 
 use anyhow::Error;
 use proxmox_schema::{ApiStringFormat, Schema, StringSchema, api, const_regex};

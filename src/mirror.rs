@@ -1,25 +1,21 @@
-use std::{
-    cmp::max,
-    collections::HashMap,
-    io::Read,
-    path::{Path, PathBuf},
-};
+use std::cmp::max;
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Error, bail, format_err};
 use flate2::bufread::GzDecoder;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use nix::libc;
+
 use proxmox_http::{HttpClient, HttpOptions, ProxyConfig, client::sync::Client};
 use proxmox_schema::{ApiType, Schema};
 use proxmox_sys::fs::file_get_contents;
 
-use crate::{
-    FetchResult, Progress,
-    config::{MirrorConfig, SkipConfig, SubscriptionKey, WeakCryptoConfig},
-    convert_repo_line,
-    pool::Pool,
-    types::{Diff, SNAPSHOT_REGEX, Snapshot},
-};
+use crate::config::{MirrorConfig, SkipConfig, SubscriptionKey, WeakCryptoConfig};
+use crate::pool::Pool;
+use crate::types::{Diff, SNAPSHOT_REGEX, Snapshot};
+use crate::{FetchResult, Progress, convert_repo_line};
 
 use proxmox_apt::deb822::{
     CheckSums, CompressionType, FileReference, FileReferenceType, PackagesFile, ReleaseFile,

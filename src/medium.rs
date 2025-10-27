@@ -1,25 +1,23 @@
-use std::{
-    collections::{HashMap, HashSet},
-    fs::Metadata,
-    os::linux::fs::MetadataExt,
-    path::{Path, PathBuf},
-};
+use std::collections::{HashMap, HashSet};
+use std::fs::Metadata;
+use std::os::linux::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Error, bail, format_err};
 use nix::libc;
 use openssl::sha::sha256;
+use serde::{Deserialize, Serialize};
+
 use proxmox_subscription::SubscriptionInfo;
 use proxmox_sys::fs::{CreateOptions, file_get_contents, replace_file};
 use proxmox_time::{epoch_i64, epoch_to_rfc3339_utc};
-use serde::{Deserialize, Serialize};
 
-use crate::{
-    config::{self, ConfigLockGuard, MediaConfig, MirrorConfig},
-    generate_repo_file_line,
-    mirror::pool,
-    pool::Pool,
-    types::{Diff, SNAPSHOT_REGEX, Snapshot},
-};
+use crate::config::{self, ConfigLockGuard, MediaConfig, MirrorConfig};
+use crate::generate_repo_file_line;
+use crate::mirror::pool;
+use crate::pool::Pool;
+use crate::types::{Diff, SNAPSHOT_REGEX, Snapshot};
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 /// Information about a mirror on the medium.

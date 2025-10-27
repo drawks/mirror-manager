@@ -2,12 +2,13 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 use anyhow::{Error, bail};
-use proxmox_subscription::{SubscriptionInfo, sign::ServerBlob};
 use serde::{Deserialize, Serialize};
 
 use proxmox_schema::{ApiStringFormat, ApiType, Updater, api};
 use proxmox_section_config::{SectionConfig, SectionConfigData, SectionConfigPlugin};
 use proxmox_subscription::ProductType;
+use proxmox_subscription::SubscriptionInfo;
+use proxmox_subscription::sign::ServerBlob;
 use proxmox_sys::fs::{CreateOptions, replace_file};
 
 use crate::types::{

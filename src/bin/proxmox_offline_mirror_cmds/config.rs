@@ -1,4 +1,6 @@
-use std::{env, fs::remove_dir_all, path::Path};
+use std::env;
+use std::fs::remove_dir_all;
+use std::path::Path;
 
 use anyhow::{Error, bail};
 use serde_json::Value;
@@ -9,11 +11,11 @@ use proxmox_router::cli::{
 };
 use proxmox_schema::{ApiType, ArraySchema, ReturnType, api, param_bail};
 
-use proxmox_offline_mirror::{
-    config::{MediaConfig, MediaConfigUpdater, MirrorConfig, MirrorConfigUpdater},
-    mirror,
-    types::{MEDIA_ID_SCHEMA, MIRROR_ID_SCHEMA},
+use proxmox_offline_mirror::config::{
+    MediaConfig, MediaConfigUpdater, MirrorConfig, MirrorConfigUpdater,
 };
+use proxmox_offline_mirror::mirror;
+use proxmox_offline_mirror::types::{MEDIA_ID_SCHEMA, MIRROR_ID_SCHEMA};
 
 pub fn get_config_path() -> String {
     env::var("PROXMOX_OFFLINE_MIRROR_CONFIG")
