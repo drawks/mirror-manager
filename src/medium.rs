@@ -117,9 +117,7 @@ fn lock(base: &Path) -> Result<ConfigLockGuard, Error> {
 
 // Helper to get statefile path
 fn statefile(base: &Path) -> PathBuf {
-    let mut statefile = base.to_path_buf();
-    statefile.push(".mirror-state");
-    statefile
+    base.to_path_buf().join(".mirror-state")
 }
 
 // Helper to load statefile
