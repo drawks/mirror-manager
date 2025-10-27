@@ -28,11 +28,7 @@ use proxmox_offline_mirror::medium::{self, MediumState, generate_repo_snippet};
 
 fn load_mirror_state(source: &str) -> Result<MediumState, Error> {
     if source.starts_with("http://") || source.starts_with("https://") {
-        let state_url = if source.ends_with('/') {
-            format!("{}.mirror-state", source)
-        } else {
-            format!("{}/.mirror-state", source)
-        };
+        let state_url = format!("{}/.mirror-state", source.trim_end_matches('/'));
 
         let options = HttpOptions {
             user_agent: Some(
