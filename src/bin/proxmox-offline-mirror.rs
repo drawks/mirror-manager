@@ -368,20 +368,25 @@ fn action_add_mirror(config: &SectionConfigData) -> Result<Vec<MirrorConfig>, Er
         let architectures = vec!["amd64".to_string(), "all".to_string()];
 
         if add_debian_repo {
+            let components = if release >= &Release::Bookworm {
+                "main contrib non-free-firmware"
+            } else {
+                "main contrib"
+            };
             extra_repos.push(derive_debian_repo(
                 release,
                 &DebianVariant::Main,
-                "main contrib",
+                components,
             )?);
             extra_repos.push(derive_debian_repo(
                 release,
                 &DebianVariant::Updates,
-                "main contrib",
+                components,
             )?);
             extra_repos.push(derive_debian_repo(
                 release,
                 &DebianVariant::Security,
-                "main contrib",
+                components,
             )?);
         }
         (
