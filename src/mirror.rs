@@ -422,7 +422,7 @@ fn fetch_plain_file(
             Some(checksums),
             config.auth.as_deref(),
         )?;
-        locked.add_file(fetched.data_ref(), checksums, config.verify)?;
+        locked.add_file(fetched.data_ref(), checksums, config.sync)?;
         fetched
     };
 
