@@ -7,11 +7,15 @@ vcs_git = "git://git.proxmox.com/git/proxmox-offline-mirror.git"
 vcs_browser = "https://git.proxmox.com/?p=proxmox-offline-mirror.git"
 build_depends = [
  "bash-completion",
+ "faketime <!nocheck>",
  "fonts-lato",
  "fonts-open-sans",
  "latexmk",
+ "libpve-common-perl <!nocheck>",
+ "python3 <!nocheck>",
  "python3-sphinx",
  "rsync",
+ "sq <!nocheck>",
  "texlive-fonts-recommended",
  "texlive-xetex",
 ]

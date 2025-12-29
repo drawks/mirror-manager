@@ -68,7 +68,7 @@ update-dcontrol: #$(BUILDDIR)
 build: $(BUILDDIR)
 $(BUILDDIR):
 	rm -rf $@ $@.tmp; mkdir $@.tmp
-	cp -a src docs debian Cargo.toml Makefile defines.mk $@.tmp/
+	cp -a src docs debian tests Cargo.toml Makefile defines.mk $@.tmp/
 	mv $@.tmp $@
 
 .PHONY: deb
@@ -97,6 +97,15 @@ dinstall: $(DEB)
 upload: UPLOAD_DIST ?= $(DEB_DISTRIBUTION)
 upload: $(DEBS)
 	tar cf - $(DEBS) | ssh -X repoman@repo.proxmox.com -- upload --product pve,pmg,pbs,pdm,pbs-client --dist $(UPLOAD_DIST) --arch $(DEB_HOST_ARCH)
+
+.PHONY: test
+test: cargo-build
+	$(CARGO) test $(CARGO_BUILD_ARGS)
+	perl tests/regression-test.pl $(COMPILEDIR)/proxmox-offline-mirror
+
+.PHONY: tidy
+tidy:
+	git ls-files ':*.p[ml]' | xargs -n4 -P0 proxmox-perltidy
 
 .PHONY: distclean
 distclean: clean

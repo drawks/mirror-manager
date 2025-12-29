@@ -32,8 +32,9 @@ override_dh_auto_configure:
 	dh_auto_configure
 
 override_dh_auto_test:
-	# skip for now to avoid additional debug builds - no tests anyway
-	# dh_auto_test -- test --all
+	# runs the cargo unit tests plus the perl regression suite; debhelper skips this
+	# target entirely under the nocheck profile, matching the <!nocheck> build-deps
+	$(MAKE) test
 
 execute_after_dh_auto_install:
 	/usr/share/cargo/bin/dh-cargo-built-using $(DEB_CARGO_PACKAGE)
