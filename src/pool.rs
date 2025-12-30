@@ -430,7 +430,10 @@ impl PoolLockGuard<'_> {
         while let Some(parent) = path.parent() {
             path = parent;
 
-            if !self.pool.path_in_link_dir(path) || path.read_dir()?.next().is_some() {
+            if !self.pool.path_in_link_dir(path)
+                || path == self.pool.link_dir
+                || path.read_dir()?.next().is_some()
+            {
                 break;
             }
 
@@ -471,7 +474,11 @@ impl PoolLockGuard<'_> {
             }
 
             let meta = path.metadata()?;
-            if remove_empty_dir && meta.is_dir() && path.read_dir()?.next().is_none() {
+            if remove_empty_dir
+                && meta.is_dir()
+                && path != self.pool.link_dir
+                && path.read_dir()?.next().is_none()
+            {
                 std::fs::remove_dir(path)?;
                 return Ok(());
             }

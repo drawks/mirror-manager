@@ -183,7 +183,7 @@ subtest "signature verification rejects wrong key" => sub {
         "snapshot create fails when the repo is signed by a different key",
         qr/No valid signature found/,
     );
-    pom_ok("config mirror remove --id wrong-key-mirror --remove-data false");
+    pom_ok("config mirror remove --id wrong-key-mirror --remove-data true");
 };
 
 subtest "snapshot creation" => sub {
@@ -326,7 +326,7 @@ subtest "error handling" => sub {
 };
 
 subtest "mirror removal" => sub {
-    pom_ok("config mirror remove --id test-mirror --remove-data false");
+    pom_ok("config mirror remove --id test-mirror --remove-data true");
     my (undef, $list_out) = pom("config mirror list", noerr => 1);
     unlike($list_out, qr/test-mirror/, "mirror removed from config");
 };
