@@ -496,6 +496,8 @@ fn action_add_mirror(config: &SectionConfigData) -> Result<Vec<MirrorConfig>, Er
                 ignore_errors: false,
                 skip,
                 weak_crypto: None,
+                latest_symlink: None,
+                latest_symlink_name: None,
             });
         }
     }
@@ -512,6 +514,8 @@ fn action_add_mirror(config: &SectionConfigData) -> Result<Vec<MirrorConfig>, Er
         ignore_errors: false,
         skip,
         weak_crypto: None,
+        latest_symlink: None,
+        latest_symlink_name: None,
     };
 
     configs.push(main_config);

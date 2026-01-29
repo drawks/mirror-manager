@@ -14,7 +14,10 @@ use proxmox_subscription::SubscriptionStatus;
 
 use proxmox_offline_mirror::config::{MirrorConfig, SubscriptionKey};
 use proxmox_offline_mirror::mirror;
-use proxmox_offline_mirror::types::{MIRROR_ID_SCHEMA, Snapshot};
+use proxmox_offline_mirror::snapshot_name;
+use proxmox_offline_mirror::types::{
+    LatestSymlinkEntry, MIRROR_ID_SCHEMA, MirrorSnapshotList, Snapshot, SnapshotListSummary,
+};
 
 use super::get_config_path;
 
@@ -63,12 +66,23 @@ fn pool_dedup_key(base_dir: &str) -> PathBuf {
                 optional: true,
                 default: false,
                 description: "Only fetch the indices and print a summary of the missing package files, without downloading them or creating a snapshot.",
-            }
+            },
+            "latest-symlink": {
+                type: bool,
+                optional: true,
+                description: "Set to false to leave the latest-snapshot symlink unchanged in \
+                    this run. It can only be enabled in the mirror configuration.",
+            },
         },
     },
  )]
 /// Create a repository snapshot, downloading any required files missing from the pool.
-async fn create_snapshot(id: String, dry_run: bool, _param: Value) -> Result<(), Error> {
+async fn create_snapshot(
+    id: String,
+    dry_run: bool,
+    latest_symlink: Option<bool>,
+    _param: Value,
+) -> Result<(), Error> {
     let config = get_config_path();
 
     let (section_config, _digest) = proxmox_offline_mirror::config::config(&config)?;
@@ -81,6 +95,7 @@ async fn create_snapshot(id: String, dry_run: bool, _param: Value) -> Result<(),
         &Snapshot::now(),
         subscription,
         dry_run,
+        proxmox_offline_mirror::mirror::CreateSnapshotOptions { latest_symlink },
     )?;
 
     Ok(())
@@ -94,12 +109,22 @@ async fn create_snapshot(id: String, dry_run: bool, _param: Value) -> Result<(),
                 optional: true,
                 default: false,
                 description: "Only fetch the indices and print a summary of the missing package files, without downloading them or creating a snapshot.",
-            }
+            },
+            "latest-symlink": {
+                type: bool,
+                optional: true,
+                description: "Set to false to leave the latest-snapshot symlink unchanged in \
+                    this run. It can only be enabled in the mirror configuration.",
+            },
         },
     },
  )]
 /// Create a snapshot of each configured mirror, downloading required files missing from the pool.
-async fn create_snapshots(dry_run: bool, _param: Value) -> Result<(), Error> {
+async fn create_snapshots(
+    dry_run: bool,
+    latest_symlink: Option<bool>,
+    _param: Value,
+) -> Result<(), Error> {
     let config = get_config_path();
 
     let (section_config, _digest) = proxmox_offline_mirror::config::config(&config)?;
@@ -123,6 +148,7 @@ async fn create_snapshots(dry_run: bool, _param: Value) -> Result<(), Error> {
             &Snapshot::now(),
             subscription,
             dry_run,
+            proxmox_offline_mirror::mirror::CreateSnapshotOptions { latest_symlink },
         );
         if let Err(err) = &res {
             eprintln!("Failed to create snapshot for '{mirror_id}' - {err}");
@@ -170,31 +196,41 @@ async fn list_snapshots(id: Option<String>, param: Value) -> Result<(), Error> {
     let config = get_config_path();
 
     let (config, _digest) = proxmox_offline_mirror::config::config(&config)?;
-    let res = if let Some(id) = id {
-        let config: MirrorConfig = config.lookup("mirror", &id)?;
 
-        let list = mirror::list_snapshots(&config)?;
-        let mut map = BTreeMap::new();
-        map.insert(config.id, list);
-        map
+    let single = id.is_some();
+    let mirrors: Vec<MirrorConfig> = if let Some(id) = id {
+        vec![config.lookup("mirror", &id)?]
     } else {
-        let mirrors: Vec<MirrorConfig> = config.convert_to_typed_array("mirror")?;
-        mirrors
-            .into_iter()
-            .fold(BTreeMap::new(), |mut map, mirror| {
-                match mirror::list_snapshots(&mirror) {
-                    Ok(list) => {
-                        map.insert(mirror.id, list);
-                    }
-                    Err(err) => eprintln!("Failed to list snapshots for {} - {err}", mirror.id),
-                }
-                map
-            })
+        config.convert_to_typed_array("mirror")?
     };
+
+    let mut res = BTreeMap::new();
+    for mirror_config in &mirrors {
+        match mirror::list_snapshots(mirror_config) {
+            Ok(list) => {
+                // Which snapshot the stable path serves right now, so nobody has to look at the
+                // file system for it. Only reported while it points at an existing snapshot.
+                let latest = mirror_config.get_latest_symlink_name().and_then(|name| {
+                    let snapshot = snapshot_name::latest_symlink_snapshot(mirror_config, name)
+                        .ok()
+                        .flatten()?;
+                    list.contains(&snapshot).then(|| LatestSymlinkEntry {
+                        name: name.to_owned(),
+                        snapshot,
+                    })
+                });
+                res.insert(mirror_config.id.clone(), (list, latest));
+            }
+            // for an explicitly requested mirror a listing failure must fail the command, only
+            // the all-mirrors overview downgrades it to a warning to still show the others
+            Err(err) if single => return Err(err),
+            Err(err) => eprintln!("Failed to list snapshots for {} - {err}", mirror_config.id),
+        }
+    }
 
     if output_format == "text" {
         let mut first = true;
-        for (mirror, list) in res {
+        for (mirror, (list, latest)) in &res {
             if first {
                 first = false;
             } else {
@@ -203,13 +239,28 @@ async fn list_snapshots(id: Option<String>, param: Value) -> Result<(), Error> {
             let count = list.len();
             let plural = if count == 1 { "" } else { "s" };
             println!("{mirror} ({count} snapshot{plural}):");
-            for snap in &list {
-                println!("- {snap}");
+            for snap in list {
+                let mut line = format!("- {snap}");
+                if let Some(latest) = latest
+                    && latest.snapshot == *snap
+                {
+                    line.push_str(&format!(" [{}]", latest.name));
+                }
+                println!("{line}");
             }
         }
     } else {
-        let map = serde_json::json!(res);
-        format_and_print_result(&map, &output_format);
+        let summary = SnapshotListSummary {
+            mirrors: res
+                .into_iter()
+                .map(|(id, (snapshots, latest_symlink))| MirrorSnapshotList {
+                    id,
+                    snapshots,
+                    latest_symlink,
+                })
+                .collect(),
+        };
+        format_and_print_result(&serde_json::to_value(&summary)?, &output_format);
     }
     Ok(())
 }

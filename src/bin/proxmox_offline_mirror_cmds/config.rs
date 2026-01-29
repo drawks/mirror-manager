@@ -16,6 +16,7 @@ use proxmox_offline_mirror::config::{
     MediaConfig, MediaConfigUpdater, MirrorConfig, MirrorConfigUpdater,
 };
 use proxmox_offline_mirror::mirror;
+use proxmox_offline_mirror::snapshot_name;
 use proxmox_offline_mirror::types::{MEDIA_ID_SCHEMA, MIRROR_ID_SCHEMA};
 
 static CONFIG_PATH: OnceLock<String> = OnceLock::new();
@@ -221,6 +222,12 @@ pub fn update_mirror(update: MirrorConfigUpdater, id: String) -> Result<(), Erro
 
     let mut data: MirrorConfig = config.lookup("mirror", &id)?;
 
+    // Keep the entry as it is stored right now. The latest-symlink transition further down has
+    // to find the old symlink where it currently lies, and the very same update may be moving
+    // both the base directory and the symlink name.
+    let old_config = data.clone();
+    let old_name = old_config.get_latest_symlink_name().map(str::to_owned);
+
     if let Some(key_path) = update.key_path {
         data.key_path = key_path
     }
@@ -254,11 +261,131 @@ pub fn update_mirror(update: MirrorConfigUpdater, id: String) -> Result<(), Erro
     if let Some(weak_crypto) = update.weak_crypto {
         data.weak_crypto = Some(weak_crypto);
     }
+    if let Some(latest_symlink) = update.latest_symlink {
+        data.latest_symlink = Some(latest_symlink);
+    }
+    if let Some(latest_symlink_name) = update.latest_symlink_name {
+        data.latest_symlink_name = Some(latest_symlink_name);
+    }
+    let new_name = data.get_latest_symlink_name().map(str::to_owned);
+
+    if new_name != old_name {
+        if data.base_dir != old_config.base_dir {
+            bail!(
+                "cannot change base-dir and the latest-symlink settings in one update, as moving \
+                 the symlink depends on whether the snapshots were moved already. Change base-dir \
+                 first, then the latest-symlink settings."
+            );
+        }
+
+        // Check that the new name can become a symlink before storing it, otherwise a rejected
+        // name would be saved and break every following snapshot creation.
+        if let Some(new) = new_name.as_deref() {
+            snapshot_name::check_latest_symlink_usable(&old_config, new)?;
+        }
+
+        // Change the symlink before storing the configuration, and undo that if storing fails.
+        // The other order leaves the old symlink behind whenever changing it fails, under a name
+        // the stored configuration no longer maintains, where nothing updates it any more.
+        config.set_data(&id, "mirror", &data)?;
+        let change = change_latest_symlink(&old_config, old_name.as_deref(), new_name.as_deref())?;
+        if let Err(err) = proxmox_offline_mirror::config::save_config(&config_file, &config) {
+            if let Err(undo) = change.revert(&old_config) {
+                bail!("{err}, and restoring the latest symlink failed as well - {undo}");
+            }
+            return Err(err);
+        }
+        change.report();
+
+        return Ok(());
+    }
 
     config.set_data(&id, "mirror", &data)?;
     proxmox_offline_mirror::config::save_config(&config_file, &config)?;
 
     Ok(())
+}
+
+/// A latest-symlink change `config mirror update` made in the mirror directory, kept to undo it
+/// if the configuration cannot be stored.
+enum SymlinkChange {
+    Unchanged,
+    Renamed {
+        old: String,
+        new: String,
+        target: String,
+    },
+    Removed {
+        old: String,
+        target: String,
+    },
+}
+
+/// Bring the latest symlink of `mirror` from name `old` to name `new`, where `None` is disabled.
+fn change_latest_symlink(
+    mirror: &MirrorConfig,
+    old: Option<&str>,
+    new: Option<&str>,
+) -> Result<SymlinkChange, Error> {
+    // nothing on disk yet, the next snapshot creation puts the symlink in place
+    let Some(old) = old else {
+        return Ok(SymlinkChange::Unchanged);
+    };
+    let Some(target) = snapshot_name::read_latest_symlink(mirror, old)? else {
+        return Ok(SymlinkChange::Unchanged);
+    };
+    match new {
+        // Move the symlink instead of dropping it: the whole point of the feature is a stable
+        // path, so a rename must not leave the mirror without one until the next snapshot
+        // creation.
+        Some(new) => {
+            snapshot_name::set_latest_symlink(mirror, new, &target)?;
+            if let Err(err) = snapshot_name::remove_latest_symlink(mirror, old) {
+                let _ = snapshot_name::remove_latest_symlink(mirror, new);
+                return Err(err);
+            }
+            Ok(SymlinkChange::Renamed {
+                old: old.to_owned(),
+                new: new.to_owned(),
+                target,
+            })
+        }
+        None => {
+            snapshot_name::remove_latest_symlink(mirror, old)?;
+            Ok(SymlinkChange::Removed {
+                old: old.to_owned(),
+                target,
+            })
+        }
+    }
+}
+
+impl SymlinkChange {
+    fn revert(&self, mirror: &MirrorConfig) -> Result<(), Error> {
+        match self {
+            SymlinkChange::Unchanged => Ok(()),
+            SymlinkChange::Renamed { old, new, target } => {
+                snapshot_name::set_latest_symlink(mirror, old, target)?;
+                snapshot_name::remove_latest_symlink(mirror, new)?;
+                Ok(())
+            }
+            SymlinkChange::Removed { old, target } => {
+                snapshot_name::set_latest_symlink(mirror, old, target)
+            }
+        }
+    }
+
+    fn report(&self) {
+        match self {
+            SymlinkChange::Unchanged => {}
+            SymlinkChange::Renamed { old, new, .. } => {
+                println!("Renamed '{old}' symlink to '{new}'")
+            }
+            SymlinkChange::Removed { old, .. } => {
+                println!("Removed '{old}' symlink, it is no longer maintained")
+            }
+        }
+    }
 }
 
 #[api(

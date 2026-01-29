@@ -272,7 +272,11 @@ impl PoolLockGuard<'_> {
         let mut last_progress = epoch_i64();
 
         for link_entry in WalkDir::new(&self.pool.link_dir).into_iter() {
-            let path = link_entry?.into_path();
+            let link_entry = link_entry?;
+            if link_entry.file_type().is_symlink() {
+                continue;
+            }
+            let path = link_entry.into_path();
 
             let meta = path.metadata()?;
             if !meta.is_file() {
@@ -321,7 +325,11 @@ impl PoolLockGuard<'_> {
         let (target_inode_map, _target_link_count) = target.get_inode_csum_map()?;
 
         for link_entry in WalkDir::new(&target.link_dir).into_iter() {
-            let path = link_entry?.into_path();
+            let link_entry = link_entry?;
+            if link_entry.file_type().is_symlink() {
+                continue;
+            }
+            let path = link_entry.into_path();
             if target.path_in_pool(&path) {
                 continue;
             };
@@ -478,7 +486,11 @@ impl PoolLockGuard<'_> {
                             size: &mut u64,
                             remove_empty_dir: bool|
          -> Result<(), Error> {
-            let path = entry?.into_path();
+            let entry = entry?;
+            if entry.file_type().is_symlink() {
+                return Ok(());
+            }
+            let path = entry.into_path();
             if path == self.lock_path() {
                 return Ok(());
             }
@@ -582,7 +594,11 @@ impl PoolLockGuard<'_> {
                             changed: Option<&mut Vec<(PathBuf, u64)>>,
                             missing: &mut Vec<(PathBuf, u64)>|
          -> Result<(), Error> {
-            let path = entry?.into_path();
+            let entry = entry?;
+            if entry.file_type().is_symlink() {
+                return Ok(());
+            }
+            let path = entry.into_path();
 
             let meta = path.metadata()?;
             if !meta.is_file() {
@@ -642,7 +658,11 @@ impl PoolLockGuard<'_> {
                             changed: Option<&mut Vec<(PathBuf, u64)>>,
                             missing: &mut Vec<(PathBuf, u64)>|
          -> Result<(), Error> {
-            let path = entry?.into_path();
+            let entry = entry?;
+            if entry.file_type().is_symlink() {
+                return Ok(());
+            }
+            let path = entry.into_path();
 
             let meta = path.metadata()?;
             if !meta.is_file() {
@@ -725,7 +745,11 @@ impl PoolLockGuard<'_> {
         WalkDir::new(&self.link_dir)
             .into_iter()
             .try_for_each(|entry| -> Result<(), Error> {
-                let path = entry?.into_path();
+                let entry = entry?;
+                if entry.file_type().is_symlink() {
+                    return Ok(());
+                }
+                let path = entry.into_path();
                 let meta = path.metadata()?;
                 let relative = path.strip_prefix(&self.link_dir)?;
 

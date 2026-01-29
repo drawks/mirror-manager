@@ -57,6 +57,53 @@ To create the first (and subsequent) snapshots, the following command can be use
   snapshot can take both time and require significant disk space. This is especially true for the
   initial snapshot, as subsequent ones will re-use unchanged package files and indices.
 
+Latest Snapshot Symlink
+-----------------------
+
+By default, each mirror maintains a symlink called ``last`` that points to the most recently
+created snapshot, so systems can use the latest snapshot without knowing its timestamp-based name.
+
+The symlink is updated atomically after each successful snapshot creation. When the snapshot it
+points to is removed, the symlink moves to the next older snapshot, or is removed if there is none.
+The symlink exists only on the mirroring host. Offline media receive the snapshots themselves,
+accessed through their timestamp-based directory names.
+
+The feature can be configured per mirror:
+
+- ``--latest-symlink`` controls whether the symlink is maintained (default: ``true``)
+- ``--latest-symlink-name`` overrides the symlink name (default: ``last``)
+
+For example, to change the symlink name to ``current``:
+
+.. code-block:: console
+
+  proxmox-offline-mirror config mirror update --id debian-bookworm-security \
+    --latest-symlink-name current
+
+To disable the feature for a specific mirror and remove its symlink:
+
+.. code-block:: console
+
+  proxmox-offline-mirror config mirror update --id debian-bookworm-security \
+    --latest-symlink false
+
+``mirror snapshot create`` and ``create-all`` also accept ``--latest-symlink false`` to leave the
+symlink unchanged for a single run. This is useful for a test snapshot that clients should not use
+yet. If the snapshot currently served by the symlink is removed, the link falls back to an older
+snapshot rather than promoting the newer test snapshot.
+
+The symlink's name and enabled state are configured per mirror. A single run can skip updating it,
+but cannot enable it or choose a different name.
+
+``mirror snapshot list`` shows which snapshot the symlink points to.
+
+Renaming the symlink preserves its current target. You cannot change its name and ``base-dir`` in
+the same command, because the symlink's location depends on whether the snapshot directories have
+already been moved.
+
+The new name must be unused in the mirror directory, so renaming never overwrites an existing file,
+directory, or symlink.
+
 Reducing Mirror Scope
 ---------------------
 

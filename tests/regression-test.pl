@@ -11,6 +11,7 @@ use v5.36;
 
 use Cwd qw(abs_path);
 use File::Basename qw(dirname);
+use File::Path qw(make_path);
 use File::Temp qw(tempdir);
 use Test::More;
 
@@ -219,6 +220,7 @@ subtest "signature verification rejects wrong key" => sub {
 subtest "snapshot creation" => sub {
     $out = pom_ok("mirror snapshot create test-mirror");
     like($out, qr/Rotating temp\. snapshot/, "snapshot created");
+    like($out, qr/Updated 'last' symlink/, "latest symlink updated");
 
     $out = pom_ok("mirror snapshot list test-mirror");
     like($out, qr/1 snapshot\b/, "snapshot listed");
@@ -227,7 +229,11 @@ subtest "snapshot creation" => sub {
 
     ok(-d "$mirror_dir/$snap1", "snapshot dir exists");
     ok(-f "$mirror_dir/$snap1/dists/testing/Release", "release file exists");
+    is(readlink("$mirror_dir/last"), $snap1, "last symlink points to snapshot");
     ok(-d "$base/.pool", "pool dir exists");
+
+    # the listing says which snapshot the stable path serves, nobody should have to readlink
+    like($out, qr/^- \Q$snap1\E \[last\]$/m, "the listing marks the latest symlink's target");
 };
 
 subtest "second snapshot + re-use" => sub {
@@ -240,6 +246,7 @@ subtest "second snapshot + re-use" => sub {
     like($out, qr/2 snapshots/, "two snapshots listed");
     my @snaps = $out =~ /^- (\S+)/mg;
     $snap2 = $snaps[-1];
+    is(readlink("$mirror_dir/last"), $snap2, "last symlink updated to newest");
 
     # the unchanged Release file must be hardlink-shared (same inode) across both snapshots,
     # proving the pool re-used it rather than re-fetching and storing a second copy
@@ -263,6 +270,9 @@ subtest "snapshot removal" => sub {
 
     $out = pom_ok("mirror snapshot list test-mirror");
     unlike($out, qr/\Q$snap2\E/, "removed snapshot gone from list");
+
+    my $last_target = readlink("$mirror_dir/last") // 'MISSING';
+    isnt($last_target, $snap2, "latest symlink re-pointed after removal");
 };
 
 subtest "garbage collection" => sub {
@@ -339,8 +349,189 @@ subtest "dry run" => sub {
     is($snap_count, 1, "dry run did not create snapshot");
 };
 
+subtest "config update" => sub {
+    pom_ok("config mirror update --id test-mirror --latest-symlink false");
+    $out = pom_ok("config mirror show --id test-mirror --output-format json-pretty");
+    like($out, qr/"latest-symlink": false/, "config updated");
+
+    # disabling must take the now-unmaintained symlink with it, leaving it behind would strand
+    # a link that nothing updates again
+    ok(!-l "$mirror_dir/last", "disabling removed the latest symlink");
+
+    advance_time();
+    pom_ok("mirror snapshot create test-mirror");
+    ok(!-l "$mirror_dir/last", "symlink stays gone while disabled");
+
+    pom_ok("config mirror update --id test-mirror --latest-symlink true");
+    advance_time();
+    pom_ok("mirror snapshot create test-mirror");
+    ok(-l "$mirror_dir/last", "re-enabling recreates the latest symlink");
+
+    # renaming must MOVE the symlink: dropping it would leave the mirror without the stable
+    # path the feature exists for until the next snapshot creation
+    my $target_before = readlink("$mirror_dir/last");
+    pom_ok("config mirror update --id test-mirror --latest-symlink-name current");
+    ok(!-l "$mirror_dir/last", "renaming removed the old latest symlink");
+    is(readlink("$mirror_dir/current"), $target_before,
+        "renamed symlink still points at the same snapshot, with no create in between");
+    advance_time();
+    pom_ok("mirror snapshot create test-mirror");
+    ok(-l "$mirror_dir/current", "renamed latest symlink is maintained");
+    $out = pom_ok("mirror snapshot list test-mirror");
+    like($out, qr/ \[current\]$/m, "the listing marks the renamed symlink's target");
+
+    pom_ok("config mirror update --id test-mirror --latest-symlink-name last");
+    ok(!-l "$mirror_dir/current", "renaming back removed the intermediate symlink");
+    ok(-l "$mirror_dir/last", "renaming back restored the original name");
+
+    # a no-op transition must not claim to have removed anything
+    $out = pom_ok("config mirror update --id test-mirror --sync false");
+    unlike($out, qr/symlink/, "an unrelated update says nothing about the symlink");
+};
+
+subtest "latest-symlink override on snapshot creation" => sub {
+    my $before = readlink("$mirror_dir/last");
+    advance_time();
+    $out = pom_ok("mirror snapshot create test-mirror --latest-symlink false");
+    unlike($out, qr/Updated 'last' symlink/, "the override skipped the symlink update");
+    is(readlink("$mirror_dir/last"), $before, "the latest symlink stayed on the previous snapshot");
+
+    # The symlink name is a property of the mirror, not of a run: a name only one run maintained
+    # would be left behind as a stray link, so there is no per-run name.
+    pom_fails(
+        "mirror snapshot create test-mirror --latest-symlink-name weekly",
+        "there is no per-run symlink name",
+        qr/latest-symlink-name/,
+    );
+    ok(!-l "$mirror_dir/weekly", "and nothing was created under that name");
+
+    # Enabling per run has the same problem, so that is refused as well rather than laying a
+    # trap for later runs.
+    pom_ok("config mirror update --id test-mirror --latest-symlink false");
+    advance_time();
+    pom_fails(
+        "mirror snapshot create test-mirror --latest-symlink true",
+        "the symlink cannot be enabled per run while the configuration disables it",
+        qr/disabled for mirror 'test-mirror'/,
+    );
+    ok(!-l "$mirror_dir/last", "no symlink appeared");
+    pom_ok("config mirror update --id test-mirror --latest-symlink true");
+    advance_time();
+    pom_ok("mirror snapshot create test-mirror");
+    ok(-l "$mirror_dir/last", "enabled in the configuration, the symlink is back");
+};
+
 # no more snapshot creates needed, stop the HTTP server
 stop_http_server();
+
+subtest "removal falls back to an older snapshot only" => sub {
+    # A snapshot newer than the one the latest symlink serves exists only if its creation left the
+    # symlink alone, which keeps it off the stable path on purpose. Removing the served snapshot
+    # must not put that one on the stable path, but fall back to an older one, and remove the
+    # symlink when there is none. Built by hand on a mirror of its own, the decision only needs
+    # directories.
+    my $fbase = "$testdir/fallback";
+    pom_ok("config mirror add"
+        . " --id fallback-mirror"
+        . " --repository '$repo'"
+        . " --key-path '$key'"
+        . " --architectures amd64"
+        . " --base-dir '$fbase'"
+        . " --verify false"
+        . " --sync false");
+    my $fdir = "$fbase/fallback-mirror";
+    my ($s1, $s2, $t) = ('2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z', '2026-01-03T00:00:00Z');
+    make_path("$fdir/$s1", "$fdir/$s2", "$fdir/$t");
+    symlink($s2, "$fdir/last") or die "symlink: $!\n";
+
+    $out = pom_ok("mirror snapshot remove fallback-mirror $s2");
+    like($out, qr/Updated 'last' symlink -> \Q$s1\E/, "the symlink fell back to the older snapshot");
+    is(readlink("$fdir/last"), $s1, "not to the newer one kept off the stable path");
+
+    # A symlink made by hand may use an absolute target for the same snapshot, which serves it
+    # all the same, so the listing has to mark it and a removal has to handle it all the same.
+    unlink("$fdir/last") or die "unlink: $!\n";
+    symlink(abs_path("$fdir/$s1"), "$fdir/last") or die "symlink: $!\n";
+    like(
+        pom_ok("mirror snapshot list fallback-mirror"),
+        qr/^- \Q$s1\E \[last\]$/m,
+        "an absolute target is marked in the listing",
+    );
+
+    $out = pom_ok("mirror snapshot remove fallback-mirror $s1");
+    like($out, qr/Removed 'last' symlink/, "without an older snapshot the symlink goes");
+    ok(!-l "$fdir/last", "rather than serving the newer one");
+    ok(-d "$fdir/$t", "which is still there");
+
+    pom_ok("config mirror remove --id fallback-mirror --remove-data true");
+};
+
+subtest "config update rejects unusable latest-symlink changes" => sub {
+    # Moving the symlink means reading it where it is now and writing it where it will be. When
+    # base-dir moves in the same step those are two different directories, and which of them
+    # holds the snapshots depends on whether the data was moved already.
+    $out = pom_fails(
+        "config mirror update --id test-mirror --base-dir '$base-elsewhere'"
+            . " --latest-symlink-name moved",
+        "changing base-dir and the symlink name together is refused",
+        qr/cannot change base-dir and the latest-symlink settings in one update/,
+    );
+    $out = pom_ok("config mirror show --id test-mirror --output-format json-pretty");
+    like($out, qr/"base-dir": "\Q$base\E"/, "the rejected update changed nothing");
+
+    # a name that cannot become a symlink has to be rejected before it is stored, otherwise it
+    # would be saved and make every following snapshot creation fail
+    mkdir("$mirror_dir/occupied") or die "mkdir: $!\n";
+    pom_fails(
+        "config mirror update --id test-mirror --latest-symlink-name occupied",
+        "a name occupied by a directory is refused",
+        qr/'occupied' already exists in the mirror directory/,
+    );
+    $out = pom_ok("config mirror show --id test-mirror --output-format json-pretty");
+    like($out, qr/"latest-symlink-name": "last"/, "the unusable name was not stored");
+    rmdir("$mirror_dir/occupied") or die "rmdir: $!\n";
+
+    # So is one taken by a symlink: it is not ours, and replacing it would take it away, or, if
+    # storing the configuration failed afterwards, delete it for good.
+    symlink('elsewhere', "$mirror_dir/taken") or die "symlink: $!\n";
+    pom_fails(
+        "config mirror update --id test-mirror --latest-symlink-name taken",
+        "a name taken by a symlink is refused",
+        qr/'taken' already exists in the mirror directory - remove it first/,
+    );
+    is(readlink("$mirror_dir/taken"), 'elsewhere', "and the symlink is left alone");
+    unlink("$mirror_dir/taken") or die "unlink: $!\n";
+
+    # The symlink is moved before the configuration is stored, and moved back if storing fails.
+    # A failure in either step would otherwise leave the old symlink behind under a name the
+    # stored configuration no longer maintains, where nothing updates it any more.
+    SKIP: {
+        skip "root can write to read-only directories", 9 if $> == 0;
+        my $last_target = readlink("$mirror_dir/last");
+
+        chmod(0555, $mirror_dir) or die "chmod: $!\n";
+        pom_fails(
+            "config mirror update --id test-mirror --latest-symlink-name moved",
+            "a symlink that cannot be moved fails the update",
+        );
+        chmod(0755, $mirror_dir) or die "chmod: $!\n";
+        $out = pom_ok("config mirror show --id test-mirror --output-format json-pretty");
+        like($out, qr/"latest-symlink-name": "last"/, "without storing the new name");
+        is(readlink("$mirror_dir/last"), $last_target, "and the symlink stays where it was");
+
+        my $mode = (stat($testdir))[2] & 07777;
+        chmod(0555, $testdir) or die "chmod: $!\n";
+        pom_fails(
+            "config mirror update --id test-mirror --latest-symlink-name moved",
+            "a configuration that cannot be stored fails the update",
+        );
+        chmod($mode, $testdir) or die "chmod: $!\n";
+        ok(!-e "$mirror_dir/moved", "the symlink was moved back");
+        is(readlink("$mirror_dir/last"), $last_target, "to where it was");
+        $out = pom_ok("config mirror show --id test-mirror --output-format json-pretty");
+        like($out, qr/"latest-symlink-name": "last"/, "matching the stored configuration");
+    }
+};
 
 subtest "medium sync, status, diff and gc" => sub {
     my $medium_dir = "$testdir/medium";

@@ -15,6 +15,10 @@ use proxmox_sys::fs::{create_path, file_get_contents};
 use crate::config::{MirrorConfig, SkipConfig, SubscriptionKey, WeakCryptoConfig};
 use crate::helpers::http;
 use crate::pool::Pool;
+use crate::snapshot_name::{
+    atomic_update_symlink, ensure_path_usable_as_symlink, fixup_latest_symlink_for_removal,
+    validate_symlink_name,
+};
 use crate::types::{Diff, SNAPSHOT_REGEX, Snapshot};
 use crate::{FetchResult, Progress, convert_repo_line};
 
@@ -26,7 +30,7 @@ use proxmox_apt_api_types::{APTRepository, APTRepositoryPackageType};
 
 use crate::helpers;
 
-fn mirror_dir(config: &MirrorConfig) -> PathBuf {
+pub(crate) fn mirror_dir(config: &MirrorConfig) -> PathBuf {
     PathBuf::from(&config.base_dir).join(&config.id)
 }
 
@@ -764,6 +768,14 @@ fn fetch_source_packages(
     Ok(())
 }
 
+/// Optional knobs for [`create_snapshot`]. Use `..Default::default()` to keep defaults.
+#[derive(Default)]
+pub struct CreateSnapshotOptions {
+    /// `Some(false)` leaves the configured latest-snapshot symlink alone for this run. `None`
+    /// follows the configuration, and `Some(true)` is refused if the configuration disables it.
+    pub latest_symlink: Option<bool>,
+}
+
 /// Create a new snapshot of the remote repository, fetching and storing files as needed.
 ///
 /// Operates in three phases:
@@ -780,7 +792,33 @@ pub fn create_snapshot(
     snapshot: &Snapshot,
     subscription: Option<SubscriptionKey>,
     dry_run: bool,
+    options: CreateSnapshotOptions,
 ) -> Result<(), Error> {
+    let CreateSnapshotOptions { latest_symlink } = options;
+
+    // Which symlink to move at the end: the configured one, unless this run skips it. The
+    // override cannot enable the symlink either: a symlink that only a single run maintained
+    // would be left behind as a stray link that nothing updates any more, indistinguishable
+    // from one the user placed in the mirror directory on purpose.
+    let symlink_name = match (latest_symlink, config.get_latest_symlink_name()) {
+        (Some(false), _) => None,
+        (Some(true), None) => bail!(
+            "the latest symlink is disabled for mirror '{}', it can only be enabled in the \
+             configuration",
+            config.id
+        ),
+        (_, configured) => configured.map(str::to_owned),
+    };
+    let symlink_mirror_dir = mirror_dir(&config);
+
+    // Fail fast on an unusable symlink target: the authoritative check in
+    // `atomic_update_symlink` only runs after the full fetch, which for a big repository would
+    // mean hours of work thrown away over a name that never could have been used.
+    if !dry_run && let Some(name) = symlink_name.as_deref() {
+        validate_symlink_name(name)?;
+        ensure_path_usable_as_symlink(&symlink_mirror_dir, name)?;
+    }
+
     let auth = if let Some(product) = &config.use_subscription {
         match subscription {
             None => {
@@ -1093,7 +1131,27 @@ pub fn create_snapshot(
     if !dry_run {
         println!("\nRotating temp. snapshot in-place: {prefix:?} -> \"{snapshot}\"");
         let locked = config.pool.lock()?;
-        locked.rename(prefix, Path::new(&format!("{snapshot}")))?;
+        let final_path = format!("{snapshot}");
+        locked.rename(prefix, Path::new(&final_path))?;
+
+        // Update the "latest" symlink after the snapshot has been committed.
+        if let Some(name) = &symlink_name {
+            // Undo the rename if this fails, so a failed run never leaves a snapshot behind. A
+            // caller that gets an error would otherwise have to guess whether to retry, and a
+            // retry would build a second snapshot next to the first one. Everything fetched
+            // stays in the pool, so the retry only has to link it up again.
+            if let Err(err) = atomic_update_symlink(&symlink_mirror_dir, name, &final_path) {
+                if let Err(undo) = locked.rename(Path::new(&final_path), prefix) {
+                    return Err(format_err!(
+                        "{err}, and moving the snapshot back to {prefix:?} failed as well - \
+                         {undo}. Snapshot {snapshot} exists, but the '{name}' symlink does not \
+                         point to it."
+                    ));
+                }
+                return Err(err);
+            }
+            println!("Updated '{name}' symlink -> {snapshot}");
+        }
     }
 
     Ok(())
@@ -1104,6 +1162,10 @@ pub fn create_snapshot(
 pub fn remove_snapshot(config: &MirrorConfig, snapshot: &Snapshot) -> Result<(), Error> {
     let pool: Pool = pool(config)?;
     let path = pool.get_path(Path::new(&snapshot.to_string()))?;
+
+    // Move the latest symlink off the snapshot first, so that it never serves a tree that is
+    // being deleted.
+    fixup_latest_symlink_for_removal(config, snapshot)?;
 
     pool.lock()?.remove_dir(&path)
 }

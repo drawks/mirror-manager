@@ -3,7 +3,11 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use anyhow::Error;
-use proxmox_schema::{ApiStringFormat, Schema, StringSchema, api, const_regex};
+use serde::Serialize;
+
+use proxmox_schema::{
+    ApiStringFormat, ApiType, ArraySchema, Schema, StringSchema, api, const_regex,
+};
 use proxmox_serde::{forward_deserialize_to_from_str, forward_serialize_to_display};
 use proxmox_time::{epoch_i64, epoch_to_rfc3339_utc, parse_rfc3339};
 
@@ -14,7 +18,7 @@ macro_rules! PROXMOX_SAFE_ID_REGEX_STR { () => { r"(?:[A-Za-z0-9_][A-Za-z0-9._\-
 
 const_regex! {
     // copied from PBS
-    PROXMOX_SAFE_ID_REGEX = concat!(r"^", PROXMOX_SAFE_ID_REGEX_STR!(), r"$");
+    pub(crate) PROXMOX_SAFE_ID_REGEX = concat!(r"^", PROXMOX_SAFE_ID_REGEX_STR!(), r"$");
 
 }
 pub const PROXMOX_SAFE_ID_FORMAT: ApiStringFormat =
@@ -33,6 +37,19 @@ pub const MEDIA_ID_SCHEMA: Schema = StringSchema::new("Medium name.")
     .min_length(3)
     .max_length(32)
     .schema();
+
+/// Default name for the latest-snapshot symlink.
+pub const DEFAULT_LATEST_SYMLINK_NAME: &str = "last";
+
+/// Schema for the latest-snapshot symlink name, so an invalid name is rejected before it is
+/// stored in the configuration.
+pub const LATEST_SYMLINK_NAME_SCHEMA: Schema =
+    StringSchema::new("Name of the latest-snapshot symlink.")
+        .format(&PROXMOX_SAFE_ID_FORMAT)
+        .min_length(2)
+        .max_length(64)
+        .default(DEFAULT_LATEST_SYMLINK_NAME)
+        .schema();
 
 // Keys are matched loosely and treated opaquely: only the leading product tag is inspected (by
 // SubscriptionKey::product), while the trailing '.*' covers the rest, including the optional
@@ -117,6 +134,65 @@ pub struct Diff {
     pub added: DiffMember,
     pub changed: DiffMember,
     pub removed: DiffMember,
+}
+
+const SNAPSHOT_LIST_SCHEMA: Schema =
+    ArraySchema::new("Snapshots, oldest first.", &Snapshot::API_SCHEMA).schema();
+
+/// The latest-snapshot symlink, if the mirror maintains one that points at a snapshot.
+#[api(
+    properties: {
+        name: { schema: LATEST_SYMLINK_NAME_SCHEMA },
+        snapshot: { type: Snapshot },
+    }
+)]
+#[derive(Serialize)]
+pub struct LatestSymlinkEntry {
+    /// The symlink name.
+    pub name: String,
+    /// The snapshot it currently points to.
+    pub snapshot: Snapshot,
+}
+
+/// Snapshots of one mirror.
+#[api(
+    properties: {
+        id: { schema: MIRROR_ID_SCHEMA },
+        snapshots: { schema: SNAPSHOT_LIST_SCHEMA },
+        "latest-symlink": {
+            type: LatestSymlinkEntry,
+            optional: true,
+        },
+    }
+)]
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct MirrorSnapshotList {
+    /// Mirror name.
+    pub id: String,
+    /// Snapshots of this mirror, oldest first.
+    pub snapshots: Vec<Snapshot>,
+    /// The latest-snapshot symlink, if the mirror maintains one that points at a snapshot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_symlink: Option<LatestSymlinkEntry>,
+}
+
+const MIRROR_SNAPSHOT_LIST_SCHEMA: Schema = ArraySchema::new(
+    "Per-mirror snapshot listings, sorted by mirror id.",
+    &MirrorSnapshotList::API_SCHEMA,
+)
+.schema();
+
+/// Snapshot listing.
+#[api(
+    properties: {
+        mirrors: { schema: MIRROR_SNAPSHOT_LIST_SCHEMA },
+    }
+)]
+#[derive(Serialize)]
+pub struct SnapshotListSummary {
+    /// Per-mirror snapshot listings.
+    pub mirrors: Vec<MirrorSnapshotList>,
 }
 
 #[cfg(test)]

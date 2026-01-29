@@ -12,7 +12,8 @@ use proxmox_subscription::sign::ServerBlob;
 use proxmox_sys::fs::{CreateOptions, replace_file};
 
 use crate::types::{
-    MEDIA_ID_SCHEMA, MIRROR_ID_SCHEMA, PROXMOX_SERVER_ID_SCHEMA, PROXMOX_SUBSCRIPTION_KEY_SCHEMA,
+    DEFAULT_LATEST_SYMLINK_NAME, LATEST_SYMLINK_NAME_SCHEMA, MEDIA_ID_SCHEMA, MIRROR_ID_SCHEMA,
+    PROXMOX_SERVER_ID_SCHEMA, PROXMOX_SUBSCRIPTION_KEY_SCHEMA,
 };
 
 // A field of type `ProductType` gets that type's schema, whose description only names the type,
@@ -136,6 +137,15 @@ pub struct WeakCryptoConfig {
             optional: true,
             format: &ApiStringFormat::PropertyString(&WeakCryptoConfig::API_SCHEMA),
         },
+        "latest-symlink": {
+            type: bool,
+            optional: true,
+            default: true,
+        },
+        "latest-symlink-name": {
+            schema: LATEST_SYMLINK_NAME_SCHEMA,
+            optional: true,
+        },
     }
 )]
 #[derive(Clone, Debug, Serialize, Deserialize, Updater)]
@@ -169,6 +179,29 @@ pub struct MirrorConfig {
     /// Whether to allow using weak cryptography algorithms or parameters, deviating from the default policy.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub weak_crypto: Option<String>,
+    /// Whether to maintain a symlink pointing to the last successful snapshot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_symlink: Option<bool>,
+    /// Name of the latest-snapshot symlink.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_symlink_name: Option<String>,
+}
+
+impl MirrorConfig {
+    /// Returns the symlink name if the latest-symlink feature is enabled, or None if disabled.
+    ///
+    /// The feature is enabled by default (None is treated as true).
+    pub fn get_latest_symlink_name(&self) -> Option<&str> {
+        if self.latest_symlink.unwrap_or(true) {
+            Some(
+                self.latest_symlink_name
+                    .as_deref()
+                    .unwrap_or(DEFAULT_LATEST_SYMLINK_NAME),
+            )
+        } else {
+            None
+        }
+    }
 }
 
 #[api(
