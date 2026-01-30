@@ -16,7 +16,8 @@ use proxmox_offline_mirror::config::{MirrorConfig, SubscriptionKey};
 use proxmox_offline_mirror::mirror;
 use proxmox_offline_mirror::snapshot_name;
 use proxmox_offline_mirror::types::{
-    LatestSymlinkEntry, MIRROR_ID_SCHEMA, MirrorSnapshotList, Snapshot, SnapshotListSummary,
+    LatestSymlinkEntry, MIRROR_ID_SCHEMA, MirrorSnapshotList, SNAPSHOT_NAME_SCHEMA, Snapshot,
+    SnapshotListSummary, SnapshotNameEntry,
 };
 
 use super::get_config_path;
@@ -73,6 +74,10 @@ fn pool_dedup_key(base_dir: &str) -> PathBuf {
                 description: "Set to false to leave the latest-snapshot symlink unchanged in \
                     this run. It can only be enabled in the mirror configuration.",
             },
+            name: {
+                schema: SNAPSHOT_NAME_SCHEMA,
+                optional: true,
+            },
         },
     },
  )]
@@ -81,6 +86,7 @@ async fn create_snapshot(
     id: String,
     dry_run: bool,
     latest_symlink: Option<bool>,
+    name: Option<String>,
     _param: Value,
 ) -> Result<(), Error> {
     let config = get_config_path();
@@ -95,7 +101,10 @@ async fn create_snapshot(
         &Snapshot::now(),
         subscription,
         dry_run,
-        proxmox_offline_mirror::mirror::CreateSnapshotOptions { latest_symlink },
+        proxmox_offline_mirror::mirror::CreateSnapshotOptions {
+            name: name.as_deref(),
+            latest_symlink,
+        },
     )?;
 
     Ok(())
@@ -148,7 +157,10 @@ async fn create_snapshots(
             &Snapshot::now(),
             subscription,
             dry_run,
-            proxmox_offline_mirror::mirror::CreateSnapshotOptions { latest_symlink },
+            proxmox_offline_mirror::mirror::CreateSnapshotOptions {
+                name: None,
+                latest_symlink,
+            },
         );
         if let Err(err) = &res {
             eprintln!("Failed to create snapshot for '{mirror_id}' - {err}");
@@ -208,6 +220,9 @@ async fn list_snapshots(id: Option<String>, param: Value) -> Result<(), Error> {
     for mirror_config in &mirrors {
         match mirror::list_snapshots(mirror_config) {
             Ok(list) => {
+                // Best-effort: names only annotate the listing, failing to read them must not hide
+                // the snapshots themselves.
+                let names = snapshot_name::list_snapshot_names(mirror_config).unwrap_or_default();
                 // Which snapshot the stable path serves right now, so nobody has to look at the
                 // file system for it. Only reported while it points at an existing snapshot.
                 let latest = mirror_config.get_latest_symlink_name().and_then(|name| {
@@ -219,7 +234,7 @@ async fn list_snapshots(id: Option<String>, param: Value) -> Result<(), Error> {
                         snapshot,
                     })
                 });
-                res.insert(mirror_config.id.clone(), (list, latest));
+                res.insert(mirror_config.id.clone(), (list, names, latest));
             }
             // for an explicitly requested mirror a listing failure must fail the command, only
             // the all-mirrors overview downgrades it to a warning to still show the others
@@ -230,17 +245,27 @@ async fn list_snapshots(id: Option<String>, param: Value) -> Result<(), Error> {
 
     if output_format == "text" {
         let mut first = true;
-        for (mirror, (list, latest)) in &res {
+        for (mirror, (list, names, latest)) in &res {
             if first {
                 first = false;
             } else {
                 println!();
             }
+            let mut snap_names: HashMap<Snapshot, Vec<&str>> = HashMap::new();
+            for (name, snap) in names {
+                snap_names.entry(*snap).or_default().push(name);
+            }
+
             let count = list.len();
             let plural = if count == 1 { "" } else { "s" };
             println!("{mirror} ({count} snapshot{plural}):");
             for snap in list {
                 let mut line = format!("- {snap}");
+                if let Some(names) = snap_names.get(snap) {
+                    let mut names = names.clone();
+                    names.sort_unstable();
+                    line.push_str(&format!(" ({})", names.join(", ")));
+                }
                 if let Some(latest) = latest
                     && latest.snapshot == *snap
                 {
@@ -253,10 +278,18 @@ async fn list_snapshots(id: Option<String>, param: Value) -> Result<(), Error> {
         let summary = SnapshotListSummary {
             mirrors: res
                 .into_iter()
-                .map(|(id, (snapshots, latest_symlink))| MirrorSnapshotList {
-                    id,
-                    snapshots,
-                    latest_symlink,
+                .map(|(id, (snapshots, names, latest_symlink))| {
+                    let mut names: Vec<SnapshotNameEntry> = names
+                        .into_iter()
+                        .map(|(name, snapshot)| SnapshotNameEntry { name, snapshot })
+                        .collect();
+                    names.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+                    MirrorSnapshotList {
+                        id,
+                        snapshots,
+                        names,
+                        latest_symlink,
+                    }
                 })
                 .collect(),
         };
@@ -421,6 +454,62 @@ async fn diff_snapshots(
     Ok(())
 }
 
+#[api(
+    input: {
+        properties: {
+            id: {
+                schema: MIRROR_ID_SCHEMA,
+            },
+            snapshot: {
+                type: Snapshot,
+            },
+            name: {
+                schema: SNAPSHOT_NAME_SCHEMA,
+            },
+        }
+    },
+ )]
+/// Assign a name to a snapshot.
+async fn name_snapshot(
+    id: String,
+    snapshot: Snapshot,
+    name: String,
+    _param: Value,
+) -> Result<(), Error> {
+    let config = get_config_path();
+
+    let (config, _digest) = proxmox_offline_mirror::config::config(&config)?;
+    let config: MirrorConfig = config.lookup("mirror", &id)?;
+    snapshot_name::name_snapshot(&config, &snapshot, &name)?;
+    println!("Named snapshot '{snapshot}' as '{name}'");
+
+    Ok(())
+}
+
+#[api(
+    input: {
+        properties: {
+            id: {
+                schema: MIRROR_ID_SCHEMA,
+            },
+            name: {
+                schema: SNAPSHOT_NAME_SCHEMA,
+            },
+        }
+    },
+ )]
+/// Remove a snapshot name (does not remove the snapshot data).
+async fn unname_snapshot(id: String, name: String, _param: Value) -> Result<(), Error> {
+    let config = get_config_path();
+
+    let (config, _digest) = proxmox_offline_mirror::config::config(&config)?;
+    let config: MirrorConfig = config.lookup("mirror", &id)?;
+    snapshot_name::unname_snapshot(&config, &name)?;
+    println!("Removed snapshot name '{name}'");
+
+    Ok(())
+}
+
 pub fn mirror_commands() -> CommandLineInterface {
     let snapshot_cmds = CliCommandMap::new()
         .insert(
@@ -443,6 +532,14 @@ pub fn mirror_commands() -> CommandLineInterface {
                 "snapshot",
                 "other_snapshot",
             ]),
+        )
+        .insert(
+            "name",
+            CliCommand::new(&API_METHOD_NAME_SNAPSHOT).arg_param(&["id", "snapshot", "name"]),
+        )
+        .insert(
+            "unname",
+            CliCommand::new(&API_METHOD_UNNAME_SNAPSHOT).arg_param(&["id", "name"]),
         );
 
     let cmd_def = CliCommandMap::new()

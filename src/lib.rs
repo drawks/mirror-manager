@@ -28,7 +28,7 @@ pub mod helpers;
 pub mod medium;
 /// Operations concerning a mirror.
 pub mod mirror;
-/// The latest-snapshot symlink.
+/// Snapshot names and the latest-snapshot symlink.
 pub mod snapshot_name;
 /// Operations concerning subscription keys.
 pub mod subscription;

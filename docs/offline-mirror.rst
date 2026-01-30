@@ -93,7 +93,8 @@ yet. If the snapshot currently served by the symlink is removed, the link falls 
 snapshot rather than promoting the newer test snapshot.
 
 The symlink's name and enabled state are configured per mirror. A single run can skip updating it,
-but cannot enable it or choose a different name.
+but cannot enable it or choose a different name. Use a named snapshot when you need an alias that
+continues to point to the same snapshot (see below).
 
 ``mirror snapshot list`` shows which snapshot the symlink points to.
 
@@ -102,7 +103,40 @@ the same command, because the symlink's location depends on whether the snapshot
 already been moved.
 
 The new name must be unused in the mirror directory, so renaming never overwrites an existing file,
-directory, or symlink.
+directory, or symlink. If a named snapshot uses the desired name, remove that alias first with
+``mirror snapshot unname``.
+
+Named Snapshots
+---------------
+
+Snapshots can be given human-readable names, which are symlinks next to the timestamp-based
+directories. Unlike the ``last`` symlink, a name continues to point to the same snapshot. Commands
+that take a snapshot argument still require its timestamp, not its assigned name.
+
+To name a snapshot at creation time:
+
+.. code-block:: console
+
+  proxmox-offline-mirror mirror snapshot create debian-bookworm-security --name stable
+
+To name an existing snapshot:
+
+.. code-block:: console
+
+  proxmox-offline-mirror mirror snapshot name debian-bookworm-security 2025-03-05T14:30:45Z stable
+
+To remove a name without removing the underlying snapshot:
+
+.. code-block:: console
+
+  proxmox-offline-mirror mirror snapshot unname debian-bookworm-security stable
+
+The ``mirror snapshot list`` command shows names alongside the timestamps they point to.
+
+Removing a snapshot also removes its names.
+
+Like the ``last`` symlink, names exist only on the mirroring host: syncing to an offline medium
+transfers the snapshots themselves.
 
 Reducing Mirror Scope
 ---------------------

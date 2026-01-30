@@ -256,6 +256,100 @@ subtest "second snapshot + re-use" => sub {
     is($ino2, $ino1, "unchanged Release is hardlink-shared between snapshots (pool re-use)");
 };
 
+subtest "named snapshots" => sub {
+    $out = pom_ok("mirror snapshot name test-mirror '$snap1' my-name");
+    is(readlink("$mirror_dir/my-name"), $snap1, "named symlink created");
+
+    $out = pom_ok("mirror snapshot list test-mirror");
+    like($out, qr/my-name/, "list shows name");
+
+    pom_ok("mirror snapshot name test-mirror '$snap2' latest-good");
+    is(readlink("$mirror_dir/latest-good"), $snap2, "second name created");
+
+    pom_fails(
+        "mirror snapshot name test-mirror '$snap1' my-name", "duplicate name rejected",
+    );
+    pom_fails(
+        "mirror snapshot name test-mirror '$snap1' last", "latest-symlink name rejected",
+        qr/collides with the latest-symlink name/,
+    );
+    # The name is reserved for the symlink even while none exists on disk, as right after a
+    # removal of the last snapshot: a pin under it would be taken for the symlink later.
+    my $last_target = readlink("$mirror_dir/last");
+    unlink("$mirror_dir/last") or die "unlink: $!\n";
+    pom_fails(
+        "mirror snapshot name test-mirror '$snap1' last",
+        "latest-symlink name rejected without an existing symlink",
+        qr/collides with the latest-symlink name/,
+    );
+    ok(!-e "$mirror_dir/last", "and no pin was created under it");
+    symlink($last_target, "$mirror_dir/last") or die "symlink: $!\n";
+    pom_fails(
+        "mirror snapshot unname test-mirror last",
+        "unnaming the latest-symlink rejected",
+    );
+    ok(-l "$mirror_dir/last", "latest symlink still present after rejected unname");
+
+    $out = pom_ok("mirror snapshot unname test-mirror my-name");
+    ok(!-l "$mirror_dir/my-name", "named symlink removed");
+
+    # A pinned name must not become the latest-symlink name, whichever update brings that
+    # about: the transition would then delete the user's pin outright.
+    pom_fails(
+        "config mirror update --id test-mirror --latest-symlink-name latest-good",
+        "claiming a pinned name as latest-symlink-name is rejected",
+    );
+    pom_ok("config mirror update --id test-mirror --latest-symlink false");
+    pom_fails(
+        "config mirror update --id test-mirror --latest-symlink true --latest-symlink-name latest-good",
+        "re-enabling cannot claim a pinned name either",
+    );
+    is(readlink("$mirror_dir/latest-good"), $snap2, "the pinned name survived both attempts");
+    pom_ok("config mirror update --id test-mirror --latest-symlink true");
+
+    # A name pinned while the symlink was disabled blocks re-enabling it, for the same reason.
+    pom_ok("config mirror update --id test-mirror --latest-symlink false");
+    pom_ok("mirror snapshot name test-mirror '$snap2' last");
+    pom_fails(
+        "config mirror update --id test-mirror --latest-symlink true",
+        "re-enabling cannot claim a name pinned while it was off",
+    );
+    is(readlink("$mirror_dir/last"), $snap2, "the pinned name survived the rejected re-enable");
+    pom_ok("mirror snapshot unname test-mirror last");
+    pom_ok("config mirror update --id test-mirror --latest-symlink true");
+};
+
+subtest "snapshot create with --name" => sub {
+    advance_time();
+
+    $out = pom_ok("mirror snapshot create test-mirror --name tagged");
+    like($out, qr/Created snapshot name 'tagged'/, "create with name succeeded");
+
+    $out = pom_ok("mirror snapshot list test-mirror");
+    ($snap3) = $out =~ /(\S+)\s+\(tagged\)/;
+    is(readlink("$mirror_dir/tagged"), $snap3 // '', "tagged symlink created");
+
+    # The configured latest-symlink name stays reserved for a run that leaves the symlink
+    # alone: a pin under it would count as the latest symlink and be moved by the next regular
+    # run, so it would not stay pinned as the name promised.
+    advance_time();
+    pom_fails(
+        "mirror snapshot create test-mirror --latest-symlink false --name last",
+        "the latest-symlink name is refused as a snapshot name even when skipping the symlink",
+        qr/collides with the latest-symlink name/,
+    );
+    pom_ok("config mirror update --id test-mirror --latest-symlink-name weekly");
+    advance_time();
+    pom_fails(
+        "mirror snapshot create test-mirror --latest-symlink false --name weekly",
+        "a custom configured name is refused the same way",
+        qr/collides with the latest-symlink name/,
+    );
+    ok(!-l "$mirror_dir/last", "the rename removed the old latest symlink");
+    pom_ok("config mirror update --id test-mirror --latest-symlink-name last");
+    is(readlink("$mirror_dir/last"), $snap3, "and renaming it back restored it");
+};
+
 subtest "snapshot diff" => sub {
     # snap1 and snap2 mirror the same unchanged repo, so the diff must be empty in all three
     # categories - a vacuous "the word file(s) appeared" check would pass even on a broken diff
@@ -267,12 +361,13 @@ subtest "snapshot diff" => sub {
 
 subtest "snapshot removal" => sub {
     pom_ok("mirror snapshot remove test-mirror '$snap2'");
+    ok(!-l "$mirror_dir/latest-good", "named symlink cleaned up on remove");
 
     $out = pom_ok("mirror snapshot list test-mirror");
     unlike($out, qr/\Q$snap2\E/, "removed snapshot gone from list");
 
     my $last_target = readlink("$mirror_dir/last") // 'MISSING';
-    isnt($last_target, $snap2, "latest symlink re-pointed after removal");
+    is($last_target, $snap3, "latest symlink untouched when removing a non-latest snapshot");
 };
 
 subtest "garbage collection" => sub {
@@ -346,7 +441,7 @@ subtest "dry run" => sub {
     $out = pom_ok("mirror snapshot list test-mirror");
     # the heading is singular for a single snapshot, so match either form
     ($snap_count) = $out =~ /(\d+) snapshots?/;
-    is($snap_count, 1, "dry run did not create snapshot");
+    is($snap_count, 2, "dry run did not create snapshot");
 };
 
 subtest "config update" => sub {
@@ -368,12 +463,15 @@ subtest "config update" => sub {
     ok(-l "$mirror_dir/last", "re-enabling recreates the latest symlink");
 
     # renaming must MOVE the symlink: dropping it would leave the mirror without the stable
-    # path the feature exists for until the next snapshot creation
+    # path the feature exists for until the next snapshot creation, and a stranded old name is
+    # no longer the configured one and would start being reported as a pinned snapshot name
     my $target_before = readlink("$mirror_dir/last");
     pom_ok("config mirror update --id test-mirror --latest-symlink-name current");
     ok(!-l "$mirror_dir/last", "renaming removed the old latest symlink");
     is(readlink("$mirror_dir/current"), $target_before,
         "renamed symlink still points at the same snapshot, with no create in between");
+    $out = pom_ok("mirror snapshot list test-mirror");
+    unlike($out, qr/\(last\)/, "old latest symlink is not left behind as a pinned name");
     advance_time();
     pom_ok("mirror snapshot create test-mirror");
     ok(-l "$mirror_dir/current", "renamed latest symlink is maintained");
@@ -491,13 +589,14 @@ subtest "config update rejects unusable latest-symlink changes" => sub {
     like($out, qr/"latest-symlink-name": "last"/, "the unusable name was not stored");
     rmdir("$mirror_dir/occupied") or die "rmdir: $!\n";
 
-    # So is one taken by a symlink: it is not ours, and replacing it would take it away, or, if
-    # storing the configuration failed afterwards, delete it for good.
+    # So is one taken by a symlink: it is someone's snapshot name, or at least not ours, and
+    # replacing it would take it away, or, if storing the configuration failed afterwards,
+    # delete it for good.
     symlink('elsewhere', "$mirror_dir/taken") or die "symlink: $!\n";
     pom_fails(
         "config mirror update --id test-mirror --latest-symlink-name taken",
         "a name taken by a symlink is refused",
-        qr/'taken' already exists in the mirror directory - remove it first/,
+        qr/'taken' already exists in the mirror directory - .*'mirror snapshot unname'/,
     );
     is(readlink("$mirror_dir/taken"), 'elsewhere', "and the symlink is left alone");
     unlink("$mirror_dir/taken") or die "unlink: $!\n";

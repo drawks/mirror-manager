@@ -16,8 +16,8 @@ use crate::config::{MirrorConfig, SkipConfig, SubscriptionKey, WeakCryptoConfig}
 use crate::helpers::http;
 use crate::pool::Pool;
 use crate::snapshot_name::{
-    atomic_update_symlink, ensure_path_usable_as_symlink, fixup_latest_symlink_for_removal,
-    validate_symlink_name,
+    atomic_update_symlink, create_named_symlink, ensure_path_usable_as_symlink,
+    fixup_latest_symlink_for_removal, list_snapshot_names, validate_symlink_name,
 };
 use crate::types::{Diff, SNAPSHOT_REGEX, Snapshot};
 use crate::{FetchResult, Progress, convert_repo_line};
@@ -770,7 +770,9 @@ fn fetch_source_packages(
 
 /// Optional knobs for [`create_snapshot`]. Use `..Default::default()` to keep defaults.
 #[derive(Default)]
-pub struct CreateSnapshotOptions {
+pub struct CreateSnapshotOptions<'a> {
+    /// If set, atomically tag the new snapshot with the given name.
+    pub name: Option<&'a str>,
     /// `Some(false)` leaves the configured latest-snapshot symlink alone for this run. `None`
     /// follows the configuration, and `Some(true)` is refused if the configuration disables it.
     pub latest_symlink: Option<bool>,
@@ -792,9 +794,12 @@ pub fn create_snapshot(
     snapshot: &Snapshot,
     subscription: Option<SubscriptionKey>,
     dry_run: bool,
-    options: CreateSnapshotOptions,
+    options: CreateSnapshotOptions<'_>,
 ) -> Result<(), Error> {
-    let CreateSnapshotOptions { latest_symlink } = options;
+    let CreateSnapshotOptions {
+        name: snapshot_name,
+        latest_symlink,
+    } = options;
 
     // Which symlink to move at the end: the configured one, unless this run skips it. The
     // override cannot enable the symlink either: a symlink that only a single run maintained
@@ -810,6 +815,26 @@ pub fn create_snapshot(
         (_, configured) => configured.map(str::to_owned),
     };
     let symlink_mirror_dir = mirror_dir(&config);
+    let snapshot_name = snapshot_name.map(str::to_owned);
+
+    // Validate snapshot name up-front so that we fail before doing any work. The EEXIST-safe
+    // symlink(2) at commit time stays authoritative for the already-in-use check, the
+    // best-effort lstat here just fails obvious collisions before hours of fetching.
+    if let Some(ref name) = snapshot_name {
+        validate_symlink_name(name)?;
+        // Against the configured name, not the one this run maintains: a run that skips the
+        // symlink update must not pin under the name the next regular run moves, the pin would
+        // be classified as the latest symlink and silently moved along.
+        if config.get_latest_symlink_name() == Some(name.as_str()) {
+            bail!("snapshot name '{name}' collides with the latest-symlink name");
+        }
+        if !dry_run && std::fs::symlink_metadata(symlink_mirror_dir.join(name)).is_ok() {
+            bail!(
+                "snapshot name '{name}' is already in use (a stale name can be removed with \
+                 'mirror snapshot unname')"
+            );
+        }
+    }
 
     // Fail fast on an unusable symlink target: the authoritative check in
     // `atomic_update_symlink` only runs after the full fetch, which for a big repository would
@@ -1132,7 +1157,25 @@ pub fn create_snapshot(
         println!("\nRotating temp. snapshot in-place: {prefix:?} -> \"{snapshot}\"");
         let locked = config.pool.lock()?;
         let final_path = format!("{snapshot}");
-        locked.rename(prefix, Path::new(&final_path))?;
+
+        // Reserve the snapshot name before the rename: if a concurrent `mirror snapshot name`
+        // claimed it during our fetch, `create_named_symlink` fails with EEXIST and we abort
+        // before committing, rather than leaving a committed-but-unnamed snapshot. The symlink
+        // dangles until the rename below makes it resolve.
+        if let Some(name) = &snapshot_name {
+            create_named_symlink(&symlink_mirror_dir, name, &snapshot.to_string())?;
+        }
+
+        if let Err(err) = locked.rename(prefix, Path::new(&final_path)) {
+            if let Some(name) = &snapshot_name {
+                let _ = std::fs::remove_file(symlink_mirror_dir.join(name));
+            }
+            return Err(err);
+        }
+
+        if let Some(name) = &snapshot_name {
+            println!("Created snapshot name '{name}' -> {snapshot}");
+        }
 
         // Update the "latest" symlink after the snapshot has been committed.
         if let Some(name) = &symlink_name {
@@ -1147,6 +1190,9 @@ pub fn create_snapshot(
                          {undo}. Snapshot {snapshot} exists, but the '{name}' symlink does not \
                          point to it."
                     ));
+                }
+                if let Some(name) = &snapshot_name {
+                    let _ = std::fs::remove_file(symlink_mirror_dir.join(name));
                 }
                 return Err(err);
             }
@@ -1163,11 +1209,28 @@ pub fn remove_snapshot(config: &MirrorConfig, snapshot: &Snapshot) -> Result<(),
     let pool: Pool = pool(config)?;
     let path = pool.get_path(Path::new(&snapshot.to_string()))?;
 
-    // Move the latest symlink off the snapshot first, so that it never serves a tree that is
-    // being deleted.
+    // Exclusive, and held across the name cleanup, the latest-symlink fixup and the removal: a
+    // snapshot creation or a naming running alongside must not find the mirror half-way through.
+    let locked = pool.lock()?;
+
+    // Move the names and the latest symlink off the snapshot first, so that neither serves a
+    // tree that is being deleted. The names are listed under the lock, so that one assigned
+    // before the lock was taken is not missed.
+    let names = list_snapshot_names(config)?;
+    let dir = mirror_dir(config);
+    for (name, target) in names {
+        if target == *snapshot {
+            match std::fs::remove_file(dir.join(&name)) {
+                Ok(()) => println!("Removed snapshot name '{name}' (target removed)"),
+                Err(err) => eprintln!("Failed to remove snapshot name '{name}' - {err}"),
+            }
+        }
+    }
     fixup_latest_symlink_for_removal(config, snapshot)?;
 
-    pool.lock()?.remove_dir(&path)
+    locked.remove_dir(&path)?;
+    drop(locked);
+    Ok(())
 }
 
 /// Run a garbage collection on the underlying pool.

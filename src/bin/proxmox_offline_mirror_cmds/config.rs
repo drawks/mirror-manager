@@ -278,9 +278,21 @@ pub fn update_mirror(update: MirrorConfigUpdater, id: String) -> Result<(), Erro
             );
         }
 
-        // Check that the new name can become a symlink before storing it, otherwise a rejected
-        // name would be saved and break every following snapshot creation.
+        // Check everything that could make the new name unusable before storing it, otherwise
+        // a rejected name would be saved and break every following snapshot creation.
         if let Some(new) = new_name.as_deref() {
+            // Refuse to claim a name that is pinned to a snapshot: the auto-maintained symlink
+            // would silently repoint it on the next snapshot creation, and the transition
+            // below would delete it outright. Keyed off the effective new name rather than off
+            // the passed argument, so re-enabling the feature cannot claim a name pinned while
+            // it was off. Listed against the pre-update config, so the name being moved away
+            // from stays excluded and re-setting the current name remains a no-op.
+            if snapshot_name::list_snapshot_names(&old_config)?.contains_key(new) {
+                bail!(
+                    "cannot use snapshot name '{new}' as latest-symlink-name - remove the name \
+                     first with 'mirror snapshot unname'"
+                );
+            }
             snapshot_name::check_latest_symlink_usable(&old_config, new)?;
         }
 

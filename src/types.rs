@@ -83,6 +83,17 @@ pub const PROXMOX_SERVER_ID_SCHEMA: Schema = StringSchema::new("Server ID.")
     .format(&PROXMOX_SERVER_ID_FORMAT)
     .schema();
 
+/// Schema for snapshot names (human-readable aliases).
+///
+/// Uses PROXMOX_SAFE_ID format. A full RFC3339 timestamp cannot collide because of the `:`
+/// characters, which are not in the SAFE_ID alphabet; partial-timestamp-shaped names such as
+/// `2026-01-30T15` are accepted by SAFE_ID but cannot collide with any real snapshot directory.
+pub const SNAPSHOT_NAME_SCHEMA: Schema = StringSchema::new("Snapshot name.")
+    .format(&PROXMOX_SAFE_ID_FORMAT)
+    .min_length(2)
+    .max_length(64)
+    .schema();
+
 #[rustfmt::skip]
 #[macro_export]
 macro_rules! SNAPSHOT_RE { () => (r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z") }
@@ -94,8 +105,8 @@ const_regex! {
     type: String,
     format: &ApiStringFormat::Pattern(&SNAPSHOT_REGEX),
 )]
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord)]
-/// Mirror snapshot
+#[derive(Debug, Clone, Copy, Hash, PartialEq, PartialOrd, Eq, Ord)]
+/// Mirror snapshot timestamp in UTC, like 2025-03-05T14:30:45Z.
 pub struct Snapshot(i64);
 
 forward_serialize_to_display!(Snapshot);
@@ -139,6 +150,27 @@ pub struct Diff {
 const SNAPSHOT_LIST_SCHEMA: Schema =
     ArraySchema::new("Snapshots, oldest first.", &Snapshot::API_SCHEMA).schema();
 
+/// A name pinned to a snapshot.
+#[api(
+    properties: {
+        name: { schema: SNAPSHOT_NAME_SCHEMA },
+        snapshot: { type: Snapshot },
+    }
+)]
+#[derive(Serialize)]
+pub struct SnapshotNameEntry {
+    /// The assigned name.
+    pub name: String,
+    /// The snapshot it is pinned to.
+    pub snapshot: Snapshot,
+}
+
+const SNAPSHOT_NAME_LIST_SCHEMA: Schema = ArraySchema::new(
+    "Assigned names, sorted by name.",
+    &SnapshotNameEntry::API_SCHEMA,
+)
+.schema();
+
 /// The latest-snapshot symlink, if the mirror maintains one that points at a snapshot.
 #[api(
     properties: {
@@ -159,6 +191,7 @@ pub struct LatestSymlinkEntry {
     properties: {
         id: { schema: MIRROR_ID_SCHEMA },
         snapshots: { schema: SNAPSHOT_LIST_SCHEMA },
+        names: { schema: SNAPSHOT_NAME_LIST_SCHEMA },
         "latest-symlink": {
             type: LatestSymlinkEntry,
             optional: true,
@@ -172,6 +205,8 @@ pub struct MirrorSnapshotList {
     pub id: String,
     /// Snapshots of this mirror, oldest first.
     pub snapshots: Vec<Snapshot>,
+    /// Names pinned to snapshots of this mirror.
+    pub names: Vec<SnapshotNameEntry>,
     /// The latest-snapshot symlink, if the mirror maintains one that points at a snapshot.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latest_symlink: Option<LatestSymlinkEntry>,
