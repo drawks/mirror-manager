@@ -1,5 +1,5 @@
 use std::cmp::max;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -668,6 +668,24 @@ fn convert_to_globset(config: &ParsedMirrorConfig) -> Result<Option<GlobSet>, Er
     })
 }
 
+/// Pre-compute the set of sections to skip for a given component.
+///
+/// Each configured section pattern is expanded to also match the `component/section` form,
+/// allowing O(1) lookup instead of O(N) linear scan with per-package string allocations.
+fn build_skip_sections_set(
+    config: &ParsedMirrorConfig,
+    component: &str,
+) -> Option<HashSet<String>> {
+    config.skip.skip_sections.as_ref().map(|sections| {
+        let mut set = HashSet::with_capacity(sections.len() * 2);
+        for s in sections {
+            set.insert(s.clone());
+            set.insert(format!("{component}/{s}"));
+        }
+        set
+    })
+}
+
 fn fetch_binary_packages(
     config: &ParsedMirrorConfig,
     component: &str,
@@ -676,7 +694,8 @@ fn fetch_binary_packages(
     prefix: &Path,
     progress: &mut MirrorProgress,
 ) -> Result<(), Error> {
-    let skipped_package_globs = convert_to_globset(config)?;
+    let skip_sections = build_skip_sections_set(config, component);
+    let skip_globs = convert_to_globset(config)?;
 
     for (basename, references) in packages_indices {
         let total_files = references.files.len();
@@ -692,11 +711,8 @@ fn fetch_binary_packages(
         let mut skip_bytes = 0usize;
 
         for package in references.files {
-            if let Some(sections) = &config.skip.skip_sections
-                && sections.iter().any(|section| {
-                    package.section == *section
-                        || package.section == format!("{component}/{section}")
-                })
+            if let Some(ref set) = skip_sections
+                && set.contains(&package.section)
             {
                 println!(
                     "\tskipping {} - {}b (section '{}')",
@@ -706,22 +722,26 @@ fn fetch_binary_packages(
                 skip_bytes += package.size;
                 continue;
             }
-            if let Some(skipped_package_globs) = &skipped_package_globs {
-                let matches = skipped_package_globs.matches(&package.package);
-                if !matches.is_empty() {
-                    // safety, skipped_package_globs is set based on this
-                    let globs = config.skip.skip_packages.as_ref().unwrap();
-                    let matches: Vec<String> = matches.iter().map(|i| globs[*i].clone()).collect();
-                    println!(
-                        "\tskipping {} - {}b (package glob(s): {})",
-                        package.package,
-                        package.size,
-                        matches.join(", ")
-                    );
-                    skip_count += 1;
-                    skip_bytes += package.size;
-                    continue;
-                }
+            if let Some(ref globs) = skip_globs
+                && globs.is_match(&package.package)
+            {
+                // Only reach back for the full match list when we actually skip, so the hot
+                // "no-match" path stays on is_match's short-circuit.
+                let patterns = config.skip.skip_packages.as_deref().unwrap_or(&[]);
+                let matched: Vec<&str> = globs
+                    .matches(&package.package)
+                    .iter()
+                    .filter_map(|i| patterns.get(*i).map(String::as_str))
+                    .collect();
+                println!(
+                    "\tskipping {} - {}b (package glob(s): {})",
+                    package.package,
+                    package.size,
+                    matched.join(", "),
+                );
+                skip_count += 1;
+                skip_bytes += package.size;
+                continue;
             }
             let url = get_repo_url(&config.repository, &package.file);
 
@@ -795,7 +815,8 @@ fn fetch_source_packages(
     prefix: &Path,
     progress: &mut MirrorProgress,
 ) -> Result<(), Error> {
-    let skipped_package_globs = convert_to_globset(config)?;
+    let skip_sections = build_skip_sections_set(config, component);
+    let skip_globs = convert_to_globset(config)?;
 
     for (basename, references) in source_packages_indices {
         let total_source_packages = references.source_packages.len();
@@ -810,11 +831,8 @@ fn fetch_source_packages(
         let mut skip_count = 0usize;
         let mut skip_bytes = 0usize;
         for package in references.source_packages {
-            if let Some(sections) = &config.skip.skip_sections
-                && sections.iter().any(|section| {
-                    package.section.as_ref() == Some(section)
-                        || package.section == Some(format!("{component}/{section}"))
-                })
+            if let Some(ref set) = skip_sections
+                && package.section.as_ref().is_some_and(|s| set.contains(s))
             {
                 println!(
                     "\tskipping {} - {}b (section '{}')",
@@ -826,22 +844,24 @@ fn fetch_source_packages(
                 skip_bytes += package.size();
                 continue;
             }
-            if let Some(skipped_package_globs) = &skipped_package_globs {
-                let matches = skipped_package_globs.matches(&package.package);
-                if !matches.is_empty() {
-                    // safety, skipped_package_globs is set based on this
-                    let globs = config.skip.skip_packages.as_ref().unwrap();
-                    let matches: Vec<String> = matches.iter().map(|i| globs[*i].clone()).collect();
-                    println!(
-                        "\tskipping {} - {}b (package glob(s): {})",
-                        package.package,
-                        package.size(),
-                        matches.join(", ")
-                    );
-                    skip_count += 1;
-                    skip_bytes += package.size();
-                    continue;
-                }
+            if let Some(ref globs) = skip_globs
+                && globs.is_match(&package.package)
+            {
+                let patterns = config.skip.skip_packages.as_deref().unwrap_or(&[]);
+                let matched: Vec<&str> = globs
+                    .matches(&package.package)
+                    .iter()
+                    .filter_map(|i| patterns.get(*i).map(String::as_str))
+                    .collect();
+                println!(
+                    "\tskipping {} - {}b (package glob(s): {})",
+                    package.package,
+                    package.size(),
+                    matched.join(", "),
+                );
+                skip_count += 1;
+                skip_bytes += package.size();
+                continue;
             }
 
             for file_reference in package.files.values() {
