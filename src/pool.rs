@@ -1,15 +1,18 @@
 use std::cmp::max;
 use std::collections::{HashMap, hash_map::Entry};
 use std::fs::{File, Metadata, hard_link};
+use std::io::Write;
 use std::ops::Deref;
 use std::os::linux::fs::MetadataExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Error, bail, format_err};
 use nix::unistd;
 
 use proxmox_apt::deb822::CheckSums;
-use proxmox_sys::fs::{CreateOptions, create_path, file_get_contents, replace_file};
+use proxmox_sys::fs::{CreateOptions, create_path, file_get_contents};
 use proxmox_time::epoch_i64;
 use walkdir::WalkDir;
 
@@ -73,13 +76,32 @@ impl Pool {
         })
     }
 
-    /// Lock a pool to add/remove files or links, or protect against concurrent modifications.
+    /// Acquire an exclusive lock for destructive operations (GC, destroy, unlink).
     pub(crate) fn lock(&self) -> Result<PoolLockGuard<'_>, Error> {
         let timeout = std::time::Duration::new(30, 0);
         let lock = Some(proxmox_sys::fs::open_file_locked(
             self.lock_path(),
             timeout,
             true,
+            CreateOptions::default(),
+        )?);
+
+        Ok(PoolLockGuard {
+            pool: self,
+            _lock: lock,
+        })
+    }
+
+    /// Acquire a shared lock for non-destructive operations (add, link, read).
+    ///
+    /// Multiple shared locks can be held concurrently, allowing parallel snapshot creations. An
+    /// exclusive lock (for GC/destroy) waits for all shared locks to be released first.
+    pub(crate) fn lock_shared(&self) -> Result<PoolLockGuard<'_>, Error> {
+        let timeout = std::time::Duration::new(30, 0);
+        let lock = Some(proxmox_sys::fs::open_file_locked(
+            self.lock_path(),
+            timeout,
+            false,
             CreateOptions::default(),
         )?);
 
@@ -197,7 +219,21 @@ impl PoolLockGuard<'_> {
                 continue;
             };
 
-            let meta = path.metadata()?;
+            // Skip tempfiles before stat-ing: `publish_pool_file_exclusive` unlinks them right
+            // after linking, and this walk runs under a shared lock, so a concurrent add can
+            // make one vanish between readdir and stat. Same for a real entry dropped by
+            // another shared holder - neither is a reason to abort the scan.
+            if path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with(".tmp."))
+            {
+                continue;
+            }
+            let meta = match path.metadata() {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => bail!("Failed to stat pool entry {path:?} - {err}"),
+            };
             if meta.is_file() {
                 let parent_dir_name = path
                     .parent()
@@ -378,6 +414,11 @@ impl PoolLockGuard<'_> {
     /// Adds a new checksum file.
     ///
     /// If `checksums` contains multiple trusted checksums, they will be linked to the first checksum file.
+    ///
+    /// Safe to call concurrently under shared locks: the primary path is published via a
+    /// tempfile + `link(2)` that fails atomically with EEXIST if another writer got there
+    /// first, so the inode that pre-existing hardlinks under `link_dir` already point to is
+    /// never rotated. Secondary checksum paths use the same EEXIST-tolerant `hard_link`.
     pub(crate) fn add_file(
         &self,
         data: &[u8],
@@ -385,7 +426,7 @@ impl PoolLockGuard<'_> {
         sync: bool,
     ) -> Result<(), Error> {
         if self.pool.contains(checksums) {
-            bail!("Pool already contains file with this checksum.");
+            return Ok(());
         }
 
         let mut csum_paths = self.pool.get_checksum_paths(checksums)?.into_iter();
@@ -394,9 +435,18 @@ impl PoolLockGuard<'_> {
             .ok_or_else(|| format_err!("Failed to determine first checksum path"))?;
 
         ensure_parent_dir_exists(&first)?;
-        replace_file(&first, data, CreateOptions::default(), sync)?;
+        publish_pool_file_exclusive(&first, data, sync)?;
         for target in csum_paths {
-            link_file_do(&first, &target)?;
+            ensure_parent_dir_exists(&target)?;
+            match hard_link(&first, &target) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => {
+                    return Err(format_err!(
+                        "Failed to link {first:?} at {target:?} - {err}"
+                    ));
+                }
+            }
         }
 
         Ok(())
@@ -477,6 +527,27 @@ impl PoolLockGuard<'_> {
     /// - any empty directories below `link_dir` remaining after the file removal
     pub(crate) fn gc(&self) -> Result<(usize, u64), Error> {
         let (inode_map, _link_count) = self.get_inode_csum_map()?;
+
+        // Reclaim stale tempfiles left by a crashed `publish_pool_file_exclusive`: each is an
+        // extra hardlink to a real pool inode that inflates its link count, so the entry would
+        // otherwise look permanently in-use and never be collected below. Adds hold the shared
+        // lock, so under this exclusive lock any `.tmp.` file is provably abandoned. Sweep them
+        // up front so the link-count comparison in the pool-dir pass sees the corrected count.
+        for entry in WalkDir::new(&self.pool.pool_dir).into_iter() {
+            let entry = entry?;
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(".tmp."))
+            {
+                let path = entry.path();
+                println!("Removing stale tempfile {path:?}");
+                unistd::unlink(path)?;
+            }
+        }
 
         let mut count = 0;
         let mut size = 0;
@@ -706,7 +777,7 @@ impl PoolLockGuard<'_> {
             Ok(())
         };
 
-        let other = other.lock()?;
+        let other = other.lock_shared()?;
         let (csums, _) = self.get_inode_csum_map()?;
         let (other_csums, _) = other.get_inode_csum_map()?;
 
@@ -792,6 +863,55 @@ fn ensure_parent_dir_exists(path: &Path) -> Result<(), Error> {
     create_path(parent, None, None).map(|_| ())
 }
 
+/// Atomically publish `data` at `target`, leaving any pre-existing inode alone.
+///
+/// Writes to a unique tempfile in the same directory and then `link(2)`s it to `target`.
+/// If `target` already exists, `link(2)` fails with EEXIST and we treat that as success: the
+/// pool is content-addressed by `target`'s name, so the existing inode has the same content
+/// and any hardlinks under `link_dir` that already reference it must remain valid. Plain
+/// `replace_file` (tempfile + `rename(2)`) would unconditionally rotate the inode and turn
+/// those hardlinks into orphans for the next GC.
+fn publish_pool_file_exclusive(target: &Path, data: &[u8], sync: bool) -> Result<(), Error> {
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let parent = target
+        .parent()
+        .ok_or_else(|| format_err!("pool path {target:?} has no parent"))?;
+    let target_name = target
+        .file_name()
+        .ok_or_else(|| format_err!("pool path {target:?} has no file name"))?
+        .to_string_lossy();
+    let pid = std::process::id();
+    let counter = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".tmp.{pid}.{counter}.{target_name}"));
+
+    let result = (|| -> Result<(), Error> {
+        let mut tmp = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&tmp_path)?;
+        tmp.write_all(data)?;
+        if sync {
+            tmp.sync_all()?;
+        }
+        drop(tmp);
+
+        match hard_link(&tmp_path, target) {
+            Ok(()) => Ok(()),
+            // Another writer published this checksum first. Content-addressed: their content
+            // is identical to ours by construction, so leave their inode in place.
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(err) => Err(format_err!(
+                "Failed to link pool tempfile {tmp_path:?} to {target:?} - {err}"
+            )),
+        }
+    })();
+
+    let _ = std::fs::remove_file(&tmp_path);
+    result
+}
+
 impl Deref for PoolLockGuard<'_> {
     type Target = Pool;
 
@@ -802,7 +922,7 @@ impl Deref for PoolLockGuard<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::os::unix::fs::MetadataExt;
 
     use super::*;
 
@@ -837,6 +957,102 @@ mod tests {
             sha256: Some(openssl::sha::sha256(data)),
             ..Default::default()
         }
+    }
+
+    fn pool_file_of(pool: &Pool, csums: &CheckSums) -> PathBuf {
+        pool.get_checksum_paths(csums)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.exists())
+            .expect("pool file exists")
+    }
+
+    /// A stale `.tmp.` hardlink left by a crashed `publish_pool_file_exclusive` must not keep an
+    /// otherwise-orphaned pool inode alive: gc must sweep the tempfile and then reclaim the inode,
+    /// reporting the freed bytes.
+    #[test]
+    fn test_gc_reclaims_orphaned_inode_despite_stale_tempfile() {
+        let dir = TestDir::new();
+        let pool = dir.pool();
+        let data = b"orphaned-by-design pool content";
+        let csums = sha256_only(data);
+
+        {
+            let locked = pool.lock().unwrap();
+            locked.add_file(data, &csums, false).unwrap();
+            locked.link_file(&csums, Path::new("dists/foo")).unwrap();
+        }
+        let pool_file = pool_file_of(&pool, &csums);
+
+        // simulate the crash window: an extra hardlink to the inode, inflating its link count
+        let name = pool_file.file_name().unwrap().to_str().unwrap().to_owned();
+        let tmp_link = pool_file
+            .parent()
+            .unwrap()
+            .join(format!(".tmp.99999.0.{name}"));
+        hard_link(&pool_file, &tmp_link).unwrap();
+
+        // drop the only real reference, leaving an orphan (pool file + stale tmp link)
+        {
+            let locked = pool.lock().unwrap();
+            let link = pool.get_path(Path::new("dists/foo")).unwrap();
+            locked.unlink_file(&link, true).unwrap();
+        }
+
+        let (count, freed) = pool.lock().unwrap().gc().unwrap();
+        assert!(!tmp_link.exists(), "stale tempfile must be swept");
+        assert!(!pool_file.exists(), "orphaned pool inode must be collected");
+        assert_eq!(count, 1, "gc must count the reclaimed file");
+        assert_eq!(freed as usize, data.len(), "gc must report the freed bytes");
+    }
+
+    /// Concurrent publishers of the same checksum under shared locks must all succeed - the
+    /// losing writers tolerate the `link(2)` EEXIST - and leave one pool entry whose content
+    /// still matches its checksum. The winner's inode must survive the losers, otherwise a
+    /// hardlink taken by a snapshot creation running alongside them would end up orphaned.
+    #[test]
+    fn test_concurrent_add_file_is_safe() {
+        let dir = TestDir::new();
+        let pool = dir.pool();
+        let data = b"content fetched by many racing workers at once";
+        let csums = sha256_only(data);
+
+        // Nothing is published up front and all writers start together, so they race on the
+        // publish itself. Each links a snapshot path right after its add, as a creation does.
+        const WRITERS: usize = 8;
+        let barrier = std::sync::Barrier::new(WRITERS);
+        let linked_inodes: Vec<u64> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..WRITERS)
+                .map(|i| {
+                    let (pool, barrier, csums) = (&pool, &barrier, &csums);
+                    s.spawn(move || {
+                        barrier.wait();
+                        let locked = pool.lock_shared().unwrap();
+                        locked.add_file(data, csums, false).unwrap();
+                        let path = PathBuf::from(format!("2026-01-0{}T00:00:00Z/f.deb", i + 1));
+                        locked.link_file(csums, &path).unwrap();
+                        std::fs::metadata(pool.get_path(&path).unwrap())
+                            .unwrap()
+                            .ino()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        let pool_inode = std::fs::metadata(pool_file_of(&pool, &csums))
+            .unwrap()
+            .ino();
+        assert!(
+            linked_inodes.iter().all(|inode| *inode == pool_inode),
+            "a racing add must not rotate the inode under a snapshot that already linked it"
+        );
+        let got = pool
+            .lock_shared()
+            .unwrap()
+            .get_contents(&csums, true)
+            .unwrap();
+        assert_eq!(got, data, "published content matches its checksum");
     }
 
     /// Paths below the link directory come from repository indices, so one climbing out again

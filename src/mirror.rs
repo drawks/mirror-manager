@@ -49,11 +49,12 @@ const MIRROR_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 /// before any pool lock, and the entry carried here is the one to decide from: it was read while
 /// the lock was held, so no configuration update can have replaced it since.
 ///
-/// The pool lock cannot fill this role: it is taken per file operation, not for a whole run, so
-/// two creations started in the same second derive the same temporary directory name and write
-/// into each other's tree, a slow creation finishing after a faster later one moves the
-/// latest-symlink back to its older snapshot, and a removal that read the configuration before a
-/// rename of the latest-symlink deletes the renamed symlink as if it were an ordinary name.
+/// The pool lock cannot fill this role. It is shared during a snapshot creation, on purpose, so
+/// that mirrors sharing one pool can be updated at the same time. That leaves the parts which
+/// are per mirror unprotected: two creations started in the same second derive the same
+/// temporary directory name and would write into each other's tree, a slow creation finishing
+/// after a faster later one would move the latest-symlink back to its older snapshot, and a
+/// removal could classify the renamed latest-symlink as an ordinary name and delete it.
 ///
 /// Snapshot creation holds the lock for its whole run, so the other operations are refused while
 /// one is running for the same mirror rather than queuing behind it. Dropping this releases it.
@@ -70,9 +71,10 @@ pub struct LockedMirror {
 impl LockedMirror {
     /// Lock the mirror `config` describes and work from that entry as it is.
     ///
-    /// For callers that hold the configuration lock, under which the entry cannot change.
-    /// Operations that decide over the mirror's symlinks go through [`lock_mirror`], which reads
-    /// the entry under the lock it takes.
+    /// For callers that hold the configuration lock, under which the entry cannot change, or that
+    /// only need the mirror's directory tree to hold still, like a medium sync. Operations that
+    /// decide over the mirror's symlinks go through [`lock_mirror`], which reads the entry under
+    /// the lock it takes.
     pub fn from_entry(config: MirrorConfig) -> Result<Self, Error> {
         let base = PathBuf::from(&config.base_dir);
         if !base.is_dir() {
@@ -386,7 +388,7 @@ fn fetch_release(
         }));
     }
 
-    let locked = &config.pool.lock()?;
+    let locked = &config.pool.lock_shared()?;
 
     if !locked.contains(&csums) {
         locked.add_file(content, &csums, config.sync)?;
@@ -446,22 +448,18 @@ fn fetch_index_file(
     if let Some(uncompressed) = uncompressed {
         let uncompressed_path = get_dist_path(&config.repository, prefix, &uncompressed.path);
 
-        if config.pool.contains(&reference.checksums)
-            && config.pool.contains(&uncompressed.checksums)
-        {
-            let data = config
-                .pool
-                .get_contents(&uncompressed.checksums, config.verify)?;
+        // Hold one shared lock across the contains-check + read + both link operations so
+        // a concurrent exclusive GC cannot remove the pool entry between the check and use.
+        let locked = config.pool.lock_shared()?;
+        if locked.contains(&reference.checksums) && locked.contains(&uncompressed.checksums) {
+            let data = locked.get_contents(&uncompressed.checksums, config.verify)?;
 
             if dry_run {
                 return Ok(FetchResult { data, fetched: 0 });
             }
             // Ensure they're linked at current path
-            config.pool.lock()?.link_file(&reference.checksums, &path)?;
-            config
-                .pool
-                .lock()?
-                .link_file(&uncompressed.checksums, &uncompressed_path)?;
+            locked.link_file(&reference.checksums, &path)?;
+            locked.link_file(&uncompressed.checksums, &uncompressed_path)?;
             return Ok(FetchResult { data, fetched: 0 });
         }
     }
@@ -528,7 +526,7 @@ fn fetch_index_file(
         return Ok(res);
     }
 
-    let locked = &config.pool.lock()?;
+    let locked = &config.pool.lock_shared()?;
     if let Some(uncompressed) = uncompressed {
         if !locked.contains(&uncompressed.checksums) {
             locked.add_file(decompressed, &uncompressed.checksums, config.sync)?;
@@ -558,7 +556,7 @@ fn fetch_plain_file(
     need_data: bool,
     dry_run: bool,
 ) -> Result<FetchResult, Error> {
-    let locked = &config.pool.lock()?;
+    let locked = &config.pool.lock_shared()?;
     let res = if locked.contains(checksums) {
         if need_data || config.verify {
             locked
@@ -1307,7 +1305,11 @@ pub fn create_snapshot(
 
     if !dry_run {
         println!("\nRotating temp. snapshot in-place: {prefix:?} -> \"{snapshot}\"");
-        let locked = config.pool.lock()?;
+        // The shared lock is enough: it keeps GC out, the lifecycle lock keeps everything else
+        // acting on this mirror away, and the rename is atomic for a diff reading alongside.
+        // Waiting for the exclusive one would also wait for long shared holders, like a medium
+        // sync of another mirror on this pool, and fail the run after all of its fetching.
+        let locked = config.pool.lock_shared()?;
         let final_path = format!("{snapshot}");
 
         // Reserve the snapshot name before the rename: if a concurrent `mirror snapshot name`
@@ -1400,7 +1402,7 @@ pub fn diff_snapshots(
     other_snapshot: &Snapshot,
 ) -> Result<Diff, Error> {
     let pool = pool(config)?;
-    pool.lock()?.diff_dirs(
+    pool.lock_shared()?.diff_dirs(
         Path::new(&format!("{snapshot}")),
         Path::new(&format!("{other_snapshot}")),
     )

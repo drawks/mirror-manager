@@ -37,6 +37,11 @@ This command will sync all mirrors linked with this medium to the medium's mount
 Additionally, it will sync all offline keys for further processing by
 ``proxmox-offline-mirror-helper`` on the target system.
 
+While copying a mirror, synchronization holds the same per-mirror lock as snapshot creation. This
+prevents the snapshots from changing during the copy. If another operation holds the lock,
+synchronization waits up to five seconds, then fails if the mirror is still busy. Retry once the
+conflicting operation has finished.
+
 Using a Medium
 --------------
 

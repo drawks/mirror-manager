@@ -411,6 +411,23 @@ subtest "snapshot removal" => sub {
     is($last_target, $snap3, "latest symlink untouched when removing a non-latest snapshot");
 };
 
+subtest "gc reclaims stale publish tempfile" => sub {
+    # Simulate a crash inside publish_pool_file_exclusive between the link(2) and the temp
+    # unlink: a `.tmp.` hardlink left next to a real pool inode. It inflates the inode's link
+    # count, which without an explicit sweep would make the entry permanently uncollectable.
+    my @pool_files =
+        grep { -f $_ && $_ !~ m{/\.[^/]*$} } glob("$base/.pool/sha256/* $base/.pool/sha512/*");
+    ok(@pool_files > 0, "pool has checksum files");
+    my $victim = $pool_files[0];
+    my ($dir, $hex) = $victim =~ m{^(.*)/([^/]+)$};
+    my $tmp = "$dir/.tmp.99999.0.$hex";
+    ok(link($victim, $tmp), "injected stale tempfile hardlink");
+
+    $out = pom_ok("mirror gc test-mirror");
+    like($out, qr/stale tempfile/, "gc reports sweeping the stale tempfile");
+    ok(!-e $tmp, "stale tempfile removed by gc");
+};
+
 subtest "garbage collection" => sub {
     # Inject a genuine orphan: a validly-named (64-hex) pool checksum file referenced by no
     # snapshot. With link count 1 it must be collected - a bare qr/Removed/ would pass even on
@@ -603,9 +620,9 @@ subtest "removal falls back to an older snapshot only" => sub {
 };
 
 subtest "concurrent snapshot creation" => sub {
-    # Snapshot creation reads the configuration and the set of names to decide what to do, and
-    # so does everything else that changes which snapshots a mirror has. Two of them at once
-    # must not act on a state the other has already replaced, so they take a lock of their own.
+    # Snapshot creation takes shared pool locks so mirrors sharing a pool can run together.
+    # That leaves the per-mirror parts unguarded, so a second creation for the same mirror has
+    # to be turned away by a lock of its own.
     my $lockfile = "$base/.test-mirror.lck";
     ok(-e $lockfile, "the lock file sits next to the mirror dir, not inside it");
     ok(!-e "$mirror_dir/.test-mirror.lck", "nothing was placed where the pool scan would see it");
@@ -622,6 +639,27 @@ subtest "concurrent snapshot creation" => sub {
     advance_time();
     pom_ok("mirror snapshot create test-mirror");
     pass("snapshot creation works again once the lock is released");
+};
+
+subtest "snapshot creation finishes while the pool is shared" => sub {
+    # A medium sync of another mirror on the same pool holds the shared pool lock for as long as
+    # it copies. A creation has to finish alongside it rather than wait for the exclusive lock at
+    # its very end, and fail there after all of its fetching.
+    my $sbase = "$testdir/shared-pool";
+    pom_ok("config mirror add"
+        . " --id shared-mirror"
+        . " --repository '$repo'"
+        . " --key-path '$key'"
+        . " --architectures amd64"
+        . " --base-dir '$sbase'"
+        . " --verify false"
+        . " --sync false");
+    open(my $lock, '>>', "$sbase/.pool/.lock") or die "open: $!\n";
+    flock($lock, 1) or die "flock: $!\n";
+    $out = pom_ok("mirror snapshot create shared-mirror");
+    like($out, qr/Rotating temp\. snapshot/, "the creation finished while the pool was shared");
+    close($lock);
+    pom_ok("config mirror remove --id shared-mirror --remove-data true");
 };
 
 subtest "snapshot lifecycle operations serialize per mirror" => sub {
@@ -651,6 +689,14 @@ subtest "snapshot lifecycle operations serialize per mirror" => sub {
     # operation holding it becomes invisible to everything started afterwards
     pom_fails("config mirror update --id test-mirror --base-dir '$base-moved'",
         "changing base-dir takes the per-mirror lock", $busy);
+    # a medium sync walks the mirror's whole link tree against one catalog of its pool, which a
+    # snapshot creation adding files meanwhile would make it fail over
+    my $medium_dir = "$testdir/lock-medium";
+    mkdir($medium_dir) or die "mkdir $medium_dir: $!\n";
+    pom_ok("config media add --id lock-medium --mirrors test-mirror"
+        . " --mountpoint '$medium_dir' --sync false --verify false");
+    pom_fails("medium sync lock-medium", "a medium sync takes the per-mirror lock", $busy);
+    pom_ok("config media remove --id lock-medium --remove-data true");
 
     close($fh);
 
@@ -717,9 +763,6 @@ subtest "a running creation holds the mirror lock" => sub {
 
     remove_stalling_mirror('stall-mirror');
 };
-
-# no more snapshot creates needed, stop the HTTP server
-stop_http_server();
 
 subtest "config update rejects unusable latest-symlink changes" => sub {
     # Moving the symlink means reading it where it is now and writing it where it will be. When
@@ -788,6 +831,9 @@ subtest "config update rejects unusable latest-symlink changes" => sub {
         like($out, qr/"latest-symlink-name": "last"/, "matching the stored configuration");
     }
 };
+
+# no more snapshot creates needed, stop the HTTP server
+stop_http_server();
 
 subtest "removal decides from the configuration read under the lock" => sub {
     # The lock file lives below the base directory, so the configuration entry has to be read

@@ -295,10 +295,10 @@ pub fn name_snapshot(mirror: &LockedMirror, snapshot: &Snapshot, name: &str) -> 
         bail!("snapshot name '{name}' collides with the latest-symlink name");
     }
 
-    // The pool lock on top, so naming cannot interleave with `remove_snapshot`, whose name
-    // cleanup is based on a listing taken under that lock.
+    // A shared pool lock on top, so naming cannot interleave with an exclusive holder like
+    // `remove_snapshot`, whose name cleanup is based on a listing taken under that lock.
     let pool = pool(mirror)?;
-    let _lock = pool.lock()?;
+    let _lock = pool.lock_shared()?;
 
     let dir = mirror_dir(mirror);
     let snapshot_path = dir.join(snapshot.to_string());
@@ -320,10 +320,10 @@ pub fn unname_snapshot(mirror: &LockedMirror, name: &str) -> Result<(), Error> {
         bail!("'{name}' is the latest symlink, not a snapshot name");
     }
 
-    // The pool lock on top, for the same reason as in `name_snapshot`: `remove_snapshot` bases
-    // its name cleanup on a listing that must not change under it.
+    // A shared pool lock on top, as an exclusive pool holder like `remove_snapshot` bases its
+    // name cleanup on a listing that must not change under it.
     let pool = pool(mirror)?;
-    let _lock = pool.lock()?;
+    let _lock = pool.lock_shared()?;
 
     let dir = mirror_dir(mirror);
     let symlink_path = dir.join(name);

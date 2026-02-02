@@ -14,7 +14,7 @@ use proxmox_time::{epoch_i64, epoch_to_rfc3339_utc};
 
 use crate::config::{self, ConfigLockGuard, MediaConfig, MirrorConfig};
 use crate::generate_repo_file_line;
-use crate::mirror::pool;
+use crate::mirror::{LockedMirror, pool};
 use crate::pool::Pool;
 use crate::types::{Diff, SNAPSHOT_REGEX, Snapshot};
 
@@ -402,12 +402,20 @@ pub fn sync(
             Pool::create(&mirror_base, &mirror_pool)?
         };
 
+        // The sync walks the whole link tree against one catalog of the source pool, so the tree
+        // has to hold still: a snapshot creation running at the same time would add files the
+        // catalog does not know and fail the sync over them. The lifecycle lock rules that out
+        // for this mirror, while the shared pool lock below keeps other mirrors sharing the pool
+        // free to go on.
+        let mirror = LockedMirror::from_entry(mirror)?;
         let source_pool: Pool = pool(&mirror)?;
         source_pool
-            .lock()?
+            .lock_shared()?
             .sync_pool(&target_pool, medium.verify, medium.sync)?;
 
-        state.mirrors.insert(mirror.id.clone(), mirror.into());
+        state
+            .mirrors
+            .insert(mirror.id.clone(), mirror.config().into());
     }
 
     if !mirror_state.target_only.is_empty() {
@@ -513,7 +521,7 @@ pub fn diff(
         let source_pool: Pool = pool(&mirror)?;
 
         if !mirror_state.synced.contains(&mirror.id) {
-            let files = source_pool.lock()?.list_files()?;
+            let files = source_pool.lock_shared()?.list_files()?;
             diffs.insert(mirror.id, Some(convert_file_list_to_diff(files, false)));
             continue;
         }
@@ -522,14 +530,14 @@ pub fn diff(
             .ok_or_else(|| format_err!("Failed to open target pool."))?;
         diffs.insert(
             mirror.id,
-            Some(source_pool.lock()?.diff_pools(&target_pool)?),
+            Some(source_pool.lock_shared()?.diff_pools(&target_pool)?),
         );
     }
 
     for dropped in mirror_state.target_only {
         match get_target_pool(&dropped, None)? {
             Some(pool) => {
-                let files = pool.lock()?.list_files()?;
+                let files = pool.lock_shared()?.list_files()?;
                 diffs.insert(dropped, Some(convert_file_list_to_diff(files, false)));
             }
             None => {
