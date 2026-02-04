@@ -57,6 +57,17 @@ To create the first (and subsequent) snapshots, the following command can be use
   snapshot can take both time and require significant disk space. This is especially true for the
   initial snapshot, as subsequent ones will re-use unchanged package files and indices.
 
+The ``--max-downloads`` option sets the number of concurrent binary package downloads. The default
+is 1, with a maximum of 4 to limit load on the source repository. Increasing it can speed up
+snapshot creation, especially the first run. Each package is held in memory until it is stored, so
+up to this many packages are in memory at once, which matters for repositories with packages of
+hundreds of MiB, like debug symbols. Source packages are always downloaded sequentially. For
+example, to allow four concurrent binary package downloads:
+
+.. code-block:: console
+
+  proxmox-offline-mirror mirror snapshot create debian-bookworm-security --max-downloads 4
+
 Only one snapshot creation per mirror can run at a time. A second creation waits up to five
 seconds for the first to finish. If the first is still running, the second fails. Snapshots of
 different mirrors can be created in parallel, even when they share a base directory.

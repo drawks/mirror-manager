@@ -3,6 +3,8 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, mpsc};
 
 use anyhow::{Error, bail, format_err};
 use flate2::bufread::GzDecoder;
@@ -214,6 +216,7 @@ struct ParsedMirrorConfig {
     pub ignore_errors: bool,
     pub skip: SkipConfig,
     pub weak_crypto: WeakCryptoConfig,
+    pub max_downloads: usize,
 }
 
 impl TryInto<ParsedMirrorConfig> for MirrorConfig {
@@ -250,6 +253,7 @@ impl TryInto<ParsedMirrorConfig> for MirrorConfig {
             ignore_errors: self.ignore_errors,
             skip: self.skip,
             weak_crypto,
+            max_downloads: 1,
         })
     }
 }
@@ -496,7 +500,6 @@ fn fetch_index_file(
                 &path,
                 reference.size,
                 &reference.checksums,
-                true,
                 dry_run,
             )),
         })
@@ -546,41 +549,23 @@ fn fetch_index_file(
     Ok(res)
 }
 
-/// Helper to fetch arbitrary files like binary packages.
+/// Helper to fetch a file referenced by a `ReleaseFile`, returning its content.
 ///
 /// Will skip fetching if matching file already exists locally, in which case it will just be
 /// re-linked under the new path.
-///
-/// If need_data is false and the mirror config is set to skip verification, reading the file's
-/// content will be skipped as well if fetching was skipped.
 fn fetch_plain_file(
     config: &ParsedMirrorConfig,
     url: &str,
     file: &Path,
     max_size: usize,
     checksums: &CheckSums,
-    need_data: bool,
     dry_run: bool,
 ) -> Result<FetchResult, Error> {
     let locked = &config.pool.lock_shared()?;
     let res = if locked.contains(checksums) {
-        if need_data || config.verify {
-            locked
-                .get_contents(checksums, config.verify)
-                .map(|data| FetchResult { data, fetched: 0 })?
-        } else {
-            // performance optimization for .deb files if verify is false
-            // we never need the file contents and they make up the bulk of a repo
-            FetchResult {
-                data: vec![],
-                fetched: 0,
-            }
-        }
-    } else if dry_run && !need_data {
-        FetchResult {
-            data: vec![],
-            fetched: 0,
-        }
+        locked
+            .get_contents(checksums, config.verify)
+            .map(|data| FetchResult { data, fetched: 0 })?
     } else {
         let fetched = fetch_repo_file(config, url, max_size, Some(checksums))?;
         locked.add_file(fetched.data_ref(), checksums, config.sync)?;
@@ -710,42 +695,50 @@ fn fetch_binary_packages(
         let mut skip_count = 0usize;
         let mut skip_bytes = 0usize;
 
-        for package in references.files {
-            if let Some(ref set) = skip_sections
-                && set.contains(&package.section)
-            {
-                println!(
-                    "\tskipping {} - {}b (section '{}')",
-                    package.package, package.size, package.section
-                );
-                skip_count += 1;
-                skip_bytes += package.size;
-                continue;
-            }
-            if let Some(ref globs) = skip_globs
-                && globs.is_match(&package.package)
-            {
-                // Only reach back for the full match list when we actually skip, so the hot
-                // "no-match" path stays on is_match's short-circuit.
-                let patterns = config.skip.skip_packages.as_deref().unwrap_or(&[]);
-                let matched: Vec<&str> = globs
-                    .matches(&package.package)
-                    .iter()
-                    .filter_map(|i| patterns.get(*i).map(String::as_str))
-                    .collect();
-                println!(
-                    "\tskipping {} - {}b (package glob(s): {})",
-                    package.package,
-                    package.size,
-                    matched.join(", "),
-                );
-                skip_count += 1;
-                skip_bytes += package.size;
-                continue;
-            }
-            let url = get_repo_url(&config.repository, &package.file);
+        // Filter out skipped packages
+        let packages: Vec<_> = references
+            .files
+            .into_iter()
+            .filter(|package| {
+                if let Some(ref set) = skip_sections
+                    && set.contains(&package.section)
+                {
+                    println!(
+                        "\tskipping {} - {}b (section '{}')",
+                        package.package, package.size, package.section
+                    );
+                    skip_count += 1;
+                    skip_bytes += package.size;
+                    return false;
+                }
+                if let Some(ref globs) = skip_globs
+                    && globs.is_match(&package.package)
+                {
+                    // Only reach back for the full match list when we actually skip, so the
+                    // hot "no-match" path stays on is_match's short-circuit.
+                    let patterns = config.skip.skip_packages.as_deref().unwrap_or(&[]);
+                    let matched: Vec<&str> = globs
+                        .matches(&package.package)
+                        .iter()
+                        .filter_map(|i| patterns.get(*i).map(String::as_str))
+                        .collect();
+                    println!(
+                        "\tskipping {} - {}b (package glob(s): {})",
+                        package.package,
+                        package.size,
+                        matched.join(", "),
+                    );
+                    skip_count += 1;
+                    skip_bytes += package.size;
+                    return false;
+                }
+                true
+            })
+            .collect();
 
-            if dry_run {
+        if dry_run {
+            for package in &packages {
+                let url = get_repo_url(&config.repository, &package.file);
                 if config.pool.contains(&package.checksums) {
                     fetch_progress.update(&FetchResult {
                         data: vec![],
@@ -758,39 +751,26 @@ fn fetch_binary_packages(
                         fetched: package.size,
                     });
                 }
-            } else {
-                let mut full_path = PathBuf::from(prefix);
-                full_path.push(&package.file);
-
-                match fetch_plain_file(
-                    config,
-                    &url,
-                    &full_path,
-                    package.size,
-                    &package.checksums,
-                    false,
-                    dry_run,
-                ) {
-                    Ok(res) => fetch_progress.update(&res),
-                    Err(err) if config.ignore_errors => {
-                        let msg = format!(
-                            "{}: failed to fetch package '{}' - {}",
-                            basename, package.file, err,
-                        );
-                        eprintln!("{msg}");
-                        progress.warnings.push(msg);
+            }
+        } else {
+            // Prepare work items with pre-computed URLs and paths
+            let work: Vec<WorkItem> = packages
+                .iter()
+                .map(|p| {
+                    let mut path = PathBuf::from(prefix);
+                    path.push(&p.file);
+                    WorkItem {
+                        url: get_repo_url(&config.repository, &p.file),
+                        full_path: path,
+                        size: p.size,
+                        checksums: p.checksums,
                     }
-                    Err(err) => return Err(err),
-                }
-            }
+                })
+                .collect();
 
-            if fetch_progress
-                .file_count()
-                .is_multiple_of(max(total_files / 100, 1))
-            {
-                println!("\tProgress: {fetch_progress}");
-            }
+            fetch_binary_work_concurrent(config, &work, basename, &mut fetch_progress, progress)?;
         }
+
         println!("\tProgress: {fetch_progress}");
         if dry_run {
             progress.dry_run += fetch_progress;
@@ -805,6 +785,193 @@ fn fetch_binary_packages(
     }
 
     Ok(())
+}
+
+/// A package file to process during snapshot creation: linked from the pool if cached,
+/// downloaded from `url` otherwise.
+struct WorkItem {
+    url: String,
+    /// Path of the hardlink to create under the (temporary) snapshot directory.
+    full_path: PathBuf,
+    /// Expected file size according to the package index.
+    size: usize,
+    checksums: CheckSums,
+}
+
+/// Link `checksums` from the pool to `full_path` if the pool has (verified) content for it.
+///
+/// Takes its own short-lived shared lock, so callers iterating a large, mostly-cached batch do
+/// not starve an exclusive locker (GC/destroy) into its acquisition timeout - with verification
+/// enabled such a batch can take minutes.
+fn link_if_cached(
+    config: &ParsedMirrorConfig,
+    checksums: &CheckSums,
+    full_path: &Path,
+) -> Result<bool, Error> {
+    let locked = config.pool.lock_shared()?;
+    if !locked.contains(checksums) {
+        return Ok(false);
+    }
+    if config.verify {
+        locked.get_contents(checksums, true)?;
+    }
+    locked.link_file(checksums, full_path)?;
+    Ok(true)
+}
+
+/// Fetch binary packages using a two-phase approach.
+///
+/// Phase 1: link packages already present in the pool, one short-lived lock per package.
+/// Phase 2: download missing ones using `max_downloads` threads.
+fn fetch_binary_work_concurrent(
+    config: &ParsedMirrorConfig,
+    work: &[WorkItem],
+    basename: &str,
+    fetch_progress: &mut Progress,
+    progress: &mut MirrorProgress,
+) -> Result<(), Error> {
+    // Phase 1: link cached packages, collect the uncached ones (as indices into `work`)
+    let mut to_download: Vec<usize> = Vec::new();
+    for (i, item) in work.iter().enumerate() {
+        match link_if_cached(config, &item.checksums, &item.full_path) {
+            Ok(true) => {
+                fetch_progress.update(&FetchResult {
+                    data: vec![],
+                    fetched: 0,
+                });
+                // periodic progress also while only linking, a large cached repository would
+                // otherwise stay silent until the first download
+                if fetch_progress
+                    .file_count()
+                    .is_multiple_of(max(work.len() / 100, 1))
+                {
+                    println!("\tProgress: {fetch_progress}");
+                }
+            }
+            Ok(false) => to_download.push(i),
+            Err(err) if config.ignore_errors => {
+                let msg = format!("{basename}: failed to reuse cached '{}' - {err}", item.url);
+                eprintln!("{msg}");
+                progress.warnings.push(msg);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    if to_download.is_empty() {
+        return Ok(());
+    }
+
+    let n_threads = config.max_downloads.min(to_download.len());
+    if n_threads > 1 {
+        println!(
+            "\tDownloading {} new file(s) using {n_threads} threads..",
+            to_download.len()
+        );
+    } else {
+        println!("\tDownloading {} new file(s)..", to_download.len());
+    }
+
+    // Phase 2: download concurrently, process results as they arrive.
+    //
+    // A download is held in memory until the main thread has stored it, and packages can be
+    // hundreds of MiB. A worker therefore needs one of `n_threads` tokens to start a download,
+    // which the main thread hands back once it stored that package: at most `n_threads` packages
+    // are in memory at once, counting the one being stored, so a single download holds no more
+    // than fetching without any worker threads would.
+    let cancel = AtomicBool::new(false);
+    let work_index = AtomicUsize::new(0);
+    let (tx, rx) = mpsc::channel::<Result<(usize, FetchResult), Error>>();
+    let (token_tx, token_rx) = mpsc::sync_channel::<()>(n_threads);
+    for _ in 0..n_threads {
+        token_tx.send(())?;
+    }
+    let tokens = Mutex::new(token_rx);
+
+    let result: Result<(), Error> = std::thread::scope(|s| {
+        // Owned by the main thread's part, so that returning early drops it and wakes workers
+        // waiting for a token, which the scope has to join.
+        let token_tx = token_tx;
+        for _ in 0..n_threads {
+            let tx = tx.clone();
+            let cancel = &cancel;
+            let work_index = &work_index;
+            let to_download = &to_download;
+            let tokens = &tokens;
+            s.spawn(move || {
+                loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let idx = work_index.fetch_add(1, Ordering::Relaxed);
+                    if idx >= to_download.len() {
+                        break;
+                    }
+                    let token = match tokens.lock() {
+                        Ok(tokens) => tokens.recv(),
+                        Err(_) => break,
+                    };
+                    if token.is_err() {
+                        break;
+                    }
+                    let work_idx = to_download[idx];
+                    let item = &work[work_idx];
+                    let result =
+                        fetch_repo_file(config, &item.url, item.size, Some(&item.checksums))
+                            .map(|r| (work_idx, r))
+                            .map_err(|err| format_err!("failed to fetch '{}' - {err}", item.url));
+                    if tx.send(result).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+
+        // Main thread: receive downloads, add to pool, link. Re-acquire the lock per item so
+        // that GC/prune/destroy can run while workers are still downloading.
+        for msg in rx {
+            let item_result = msg.and_then(|(work_idx, result)| {
+                let item = &work[work_idx];
+                {
+                    let locked = config.pool.lock_shared()?;
+                    locked.add_file(result.data_ref(), &item.checksums, config.sync)?;
+                    locked.link_file(&item.checksums, &item.full_path)?;
+                }
+                fetch_progress.update(&result);
+
+                let total = work.len();
+                if fetch_progress
+                    .file_count()
+                    .is_multiple_of(max(total / 100, 1))
+                {
+                    println!("\tProgress: {fetch_progress}");
+                }
+                Ok(())
+            });
+            match item_result {
+                Ok(()) => {}
+                Err(err) if config.ignore_errors => {
+                    let msg = format!("{basename}: {err}");
+                    eprintln!("{msg}");
+                    progress.warnings.push(msg);
+                }
+                Err(err) => {
+                    // Signal workers to stop picking up new work. In-flight fetches are not
+                    // interrupted - workers finish their current `fetch_repo_file` before
+                    // checking `cancel` again, so propagation latency is bounded by the
+                    // client's request timeout (see `helpers::http`).
+                    cancel.store(true, Ordering::Relaxed);
+                    return Err(err);
+                }
+            }
+            // the package is stored, or given up on, so another download may start
+            let _ = token_tx.send(());
+        }
+        Ok(())
+    });
+
+    result
 }
 
 fn fetch_source_packages(
@@ -830,6 +997,7 @@ fn fetch_source_packages(
         let mut fetch_progress = Progress::new();
         let mut skip_count = 0usize;
         let mut skip_bytes = 0usize;
+        let mut work_items: Vec<WorkItem> = Vec::new();
         for package in references.source_packages {
             if let Some(ref set) = skip_sections
                 && package.section.as_ref().is_some_and(|s| set.contains(s))
@@ -867,54 +1035,114 @@ fn fetch_source_packages(
             for file_reference in package.files.values() {
                 let path = format!("{}/{}", package.directory, file_reference.file);
                 let url = get_repo_url(&config.repository, &path);
+                let mut full_path = PathBuf::from(prefix);
+                full_path.push(&path);
+                work_items.push(WorkItem {
+                    url,
+                    full_path,
+                    size: file_reference.size,
+                    checksums: file_reference.checksums,
+                });
+            }
+        }
 
-                if dry_run {
-                    if config.pool.contains(&file_reference.checksums) {
+        if dry_run {
+            for item in &work_items {
+                if config.pool.contains(&item.checksums) {
+                    fetch_progress.update(&FetchResult {
+                        data: vec![],
+                        fetched: 0,
+                    });
+                } else {
+                    println!("\t(dry-run) GET missing '{}' ({}b)", item.url, item.size);
+                    fetch_progress.update(&FetchResult {
+                        data: vec![],
+                        fetched: item.size,
+                    });
+                }
+            }
+        } else {
+            // Phase 1: link cached files, collect uncached for fetching
+            let mut to_fetch: Vec<&WorkItem> = Vec::new();
+            for item in &work_items {
+                match link_if_cached(config, &item.checksums, &item.full_path) {
+                    Ok(true) => {
                         fetch_progress.update(&FetchResult {
                             data: vec![],
                             fetched: 0,
                         });
-                    } else {
-                        println!("\t(dry-run) GET missing '{url}' ({}b)", file_reference.size);
-                        fetch_progress.update(&FetchResult {
-                            data: vec![],
-                            fetched: file_reference.size,
-                        });
+                        // periodic progress also while only linking, a large cached repository
+                        // would otherwise stay silent until the first download
+                        if fetch_progress
+                            .file_count()
+                            .is_multiple_of(max(work_items.len() / 100, 1))
+                        {
+                            println!("\tProgress: {fetch_progress}");
+                        }
                     }
-                } else {
-                    let mut full_path = PathBuf::from(prefix);
-                    full_path.push(&path);
+                    Ok(false) => to_fetch.push(item),
+                    Err(err) if config.ignore_errors => {
+                        let msg =
+                            format!("{basename}: failed to reuse cached '{}' - {err}", item.url);
+                        eprintln!("{msg}");
+                        progress.warnings.push(msg);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
 
-                    match fetch_plain_file(
-                        config,
-                        &url,
-                        &full_path,
-                        file_reference.size,
-                        &file_reference.checksums,
-                        false,
-                        dry_run,
-                    ) {
-                        Ok(res) => fetch_progress.update(&res),
+            // Phase 2: fetch uncached files sequentially. Re-acquire the lock per item so
+            // that GC/prune/destroy aren't blocked by an hours-long source fetch loop.
+            if !to_fetch.is_empty() {
+                let total_to_fetch = to_fetch.len();
+                println!("\tDownloading {total_to_fetch} new file(s)..");
+                for item in to_fetch {
+                    // Check the pool again right before fetching: a source index lists the
+                    // orig tarball once per version it carries, so a later item is often the
+                    // very file an earlier download just added. This also picks up files that
+                    // another mirror sharing the pool added since the first pass.
+                    let item_result = link_if_cached(config, &item.checksums, &item.full_path)
+                        .and_then(|cached| {
+                            if cached {
+                                return Ok(FetchResult {
+                                    data: vec![],
+                                    fetched: 0,
+                                });
+                            }
+                            let result = fetch_repo_file(
+                                config,
+                                &item.url,
+                                item.size,
+                                Some(&item.checksums),
+                            )
+                            .map_err(|err| {
+                                format_err!("failed to fetch source file '{}' - {err}", item.url)
+                            })?;
+                            let locked = config.pool.lock_shared()?;
+                            locked.add_file(result.data_ref(), &item.checksums, config.sync)?;
+                            locked.link_file(&item.checksums, &item.full_path)?;
+                            Ok(result)
+                        });
+                    match item_result {
+                        Ok(result) => fetch_progress.update(&result),
                         Err(err) if config.ignore_errors => {
-                            let msg = format!(
-                                "{}: failed to fetch package '{}' - {}",
-                                basename, file_reference.file, err,
-                            );
+                            let msg = format!("{basename}: {err}");
                             eprintln!("{msg}");
                             progress.warnings.push(msg);
                         }
                         Err(err) => return Err(err),
                     }
-                }
 
-                if fetch_progress
-                    .file_count()
-                    .is_multiple_of(max(total_source_packages / 100, 1))
-                {
-                    println!("\tProgress: {fetch_progress}");
+                    if fetch_progress
+                        .file_count()
+                        .is_multiple_of(max(total_to_fetch / 100, 1))
+                    {
+                        println!("\tProgress: {fetch_progress}");
+                    }
                 }
             }
         }
+
         println!("\tProgress: {fetch_progress}");
         if dry_run {
             progress.dry_run += fetch_progress;
@@ -936,6 +1164,9 @@ fn fetch_source_packages(
 pub struct CreateSnapshotOptions<'a> {
     /// If set, atomically tag the new snapshot with the given name.
     pub name: Option<&'a str>,
+    /// Maximum concurrent binary-package downloads (1-4). `None` keeps the conservative
+    /// default of 1.
+    pub max_downloads: Option<usize>,
     /// `Some(false)` leaves the configured latest-snapshot symlink alone for this run. `None`
     /// follows the configuration, and `Some(true)` is refused if the configuration disables it.
     pub latest_symlink: Option<bool>,
@@ -968,8 +1199,12 @@ pub fn create_snapshot(
     let config = mirror.config();
     let CreateSnapshotOptions {
         name: snapshot_name,
+        max_downloads,
         latest_symlink,
     } = options;
+    // Clamp here too, not only in the CLI schema: direct library-API callers bypass the schema
+    // bound and could otherwise spawn an unbounded number of download threads.
+    let max_downloads = max_downloads.unwrap_or(1).clamp(1, 4);
 
     // Which symlink to move at the end: the configured one, unless this run skips it. The
     // override cannot enable the symlink either: a symlink that only a single run maintained
@@ -1043,6 +1278,7 @@ pub fn create_snapshot(
     }
     let mut config: ParsedMirrorConfig = config.clone().try_into()?;
     config.auth = auth;
+    config.max_downloads = max_downloads;
 
     let prefix = format!("{snapshot}.tmp");
     let prefix = Path::new(&prefix);

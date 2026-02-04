@@ -259,9 +259,11 @@ subtest "signature verification rejects wrong key" => sub {
 };
 
 subtest "snapshot creation" => sub {
-    $out = pom_ok("mirror snapshot create test-mirror");
+    # the initial snapshot downloads everything, use it to exercise the threaded fetch path
+    $out = pom_ok("mirror snapshot create test-mirror --max-downloads 4");
     like($out, qr/Rotating temp\. snapshot/, "snapshot created");
     like($out, qr/Updated 'last' symlink/, "latest symlink updated");
+    like($out, qr/using \d+ threads/, "the threaded fetch path was actually used");
 
     $out = pom_ok("mirror snapshot list test-mirror");
     like($out, qr/1 snapshot\b/, "snapshot listed");
@@ -650,6 +652,47 @@ subtest "removal falls back to an older snapshot only" => sub {
     ok(-d "$fdir/$t", "which is still there");
 
     pom_ok("config mirror remove --id fallback-mirror --remove-data true");
+};
+
+subtest "source packages sharing an orig tarball are fetched once" => sub {
+    # A Sources index lists the orig tarball under every revision of a source package it
+    # carries. The pool is checked again right before each download, not only before the whole
+    # batch, which is what keeps the second revision from fetching the tarball again.
+    run_command(
+        [
+            'perl', "$script_dir/setup-test-repo.pl", "$testdir/fixture",
+            '--add-source', 'test-src', '1.0-1',
+        ],
+        quiet => 1,
+    );
+    run_command(
+        [
+            'perl', "$script_dir/setup-test-repo.pl", "$testdir/fixture",
+            '--add-source', 'test-src', '1.0-2',
+        ],
+        quiet => 1,
+    );
+    pom_ok("config mirror add"
+        . " --id src-mirror"
+        . " --repository 'deb-src http://127.0.0.1:$port testing main'"
+        . " --key-path '$key'"
+        . " --architectures amd64"
+        . " --base-dir '$base'"
+        . " --verify false"
+        . " --sync false");
+    advance_time();
+    pom_ok("mirror snapshot create src-mirror");
+
+    my $snap = readlink("$base/src-mirror/last") // 'MISSING';
+    my $pool = "$base/src-mirror/$snap/pool/main";
+    ok(-f "$pool/test-src_1.0-1.dsc" && -f "$pool/test-src_1.0-2.dsc",
+        "both revisions are in the snapshot");
+    ok(-f "$pool/test-src_1.0.orig.tar.xz", "so is the shared orig tarball");
+    my @orig_gets = PVE::Tools::file_get_contents($http_log)
+        =~ m{"GET /pool/main/test-src_1\.0\.orig\.tar\.xz }g;
+    is(scalar(@orig_gets), 1, "the shared orig tarball was downloaded exactly once");
+
+    pom_ok("config mirror remove --id src-mirror --remove-data true");
 };
 
 subtest "a stalled request runs into the configured timeout" => sub {

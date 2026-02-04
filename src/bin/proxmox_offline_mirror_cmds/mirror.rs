@@ -96,6 +96,16 @@ fn pool_dedup_key(base_dir: &str) -> PathBuf {
                 schema: SNAPSHOT_NAME_SCHEMA,
                 optional: true,
             },
+            "max-downloads": {
+                type: usize,
+                optional: true,
+                default: 1,
+                minimum: 1,
+                maximum: 4,
+                description: "Maximum number of concurrent binary package downloads, kept \
+                    low to spare the source repository. Each package is held in memory until \
+                    it is stored, so up to this many are in memory at once.",
+            },
         },
     },
  )]
@@ -105,6 +115,7 @@ async fn create_snapshot(
     dry_run: bool,
     latest_symlink: Option<bool>,
     name: Option<String>,
+    max_downloads: Option<usize>,
     _param: Value,
 ) -> Result<(), Error> {
     let config_path = get_config_path();
@@ -118,6 +129,7 @@ async fn create_snapshot(
         subscription,
         proxmox_offline_mirror::mirror::CreateSnapshotOptions {
             name: name.as_deref(),
+            max_downloads,
             latest_symlink,
         },
     )?;
@@ -140,6 +152,16 @@ async fn create_snapshot(
                 description: "Set to false to leave the latest-snapshot symlink unchanged in \
                     this run. It can only be enabled in the mirror configuration.",
             },
+            "max-downloads": {
+                type: usize,
+                optional: true,
+                default: 1,
+                minimum: 1,
+                maximum: 4,
+                description: "Maximum number of concurrent binary package downloads, kept \
+                    low to spare the source repository. Each package is held in memory until \
+                    it is stored, so up to this many are in memory at once.",
+            },
         },
     },
  )]
@@ -147,6 +169,7 @@ async fn create_snapshot(
 async fn create_snapshots(
     dry_run: bool,
     latest_symlink: Option<bool>,
+    max_downloads: Option<usize>,
     _param: Value,
 ) -> Result<(), Error> {
     let config_path = get_config_path();
@@ -187,6 +210,7 @@ async fn create_snapshots(
             subscription,
             proxmox_offline_mirror::mirror::CreateSnapshotOptions {
                 name: None,
+                max_downloads,
                 latest_symlink,
             },
         );
