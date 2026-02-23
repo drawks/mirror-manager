@@ -15,10 +15,11 @@ use proxmox_subscription::SubscriptionStatus;
 use proxmox_offline_mirror::config::{MirrorConfig, SubscriptionKey};
 use proxmox_offline_mirror::mirror;
 use proxmox_offline_mirror::mirror::MirrorAccess;
+use proxmox_offline_mirror::prune;
 use proxmox_offline_mirror::snapshot_name;
 use proxmox_offline_mirror::types::{
-    LatestSymlinkEntry, MIRROR_ID_SCHEMA, MirrorSnapshotList, SNAPSHOT_NAME_SCHEMA, Snapshot,
-    SnapshotListSummary, SnapshotNameEntry,
+    LatestSymlinkEntry, MIRROR_ID_SCHEMA, MirrorSnapshotList, PruneOptions, SNAPSHOT_NAME_SCHEMA,
+    Snapshot, SnapshotListSummary, SnapshotNameEntry,
 };
 
 use super::get_config_path;
@@ -559,6 +560,172 @@ async fn unname_snapshot(id: String, name: String, _param: Value) -> Result<(), 
     Ok(())
 }
 
+#[api(
+    input: {
+        properties: {
+            id: {
+                schema: MIRROR_ID_SCHEMA,
+            },
+            "keep-options": {
+                type: PruneOptions,
+                flatten: true,
+            },
+            "dry-run": {
+                type: bool,
+                optional: true,
+                default: false,
+                description: "Only show what would be removed.",
+            },
+            gc: {
+                type: bool,
+                optional: true,
+                default: false,
+                description: "Run garbage collection after pruning.",
+            },
+            "ignore-names": {
+                type: bool,
+                optional: true,
+                default: false,
+                description: "Don't protect named snapshots from pruning.",
+            },
+        },
+    },
+ )]
+/// Prune snapshots according to retention options.
+async fn prune_snapshots(
+    id: String,
+    keep_options: PruneOptions,
+    dry_run: bool,
+    gc: bool,
+    ignore_names: bool,
+    _param: Value,
+) -> Result<(), Error> {
+    let config_path = get_config_path();
+
+    let (mirror, _section_config) = open_mirror(&config_path, &id, dry_run)?;
+    prune::prune_snapshots(&mirror, &keep_options, gc, ignore_names)?;
+
+    Ok(())
+}
+
+#[api(
+    input: {
+        properties: {
+            "keep-options": {
+                type: PruneOptions,
+                flatten: true,
+            },
+            "dry-run": {
+                type: bool,
+                optional: true,
+                default: false,
+                description: "Only show what would be removed.",
+            },
+            gc: {
+                type: bool,
+                optional: true,
+                default: false,
+                description: "Run garbage collection after pruning.",
+            },
+            "ignore-names": {
+                type: bool,
+                optional: true,
+                default: false,
+                description: "Don't protect named snapshots from pruning.",
+            },
+        },
+    },
+ )]
+/// Prune snapshots for all configured mirrors.
+async fn prune_all_snapshots(
+    keep_options: PruneOptions,
+    dry_run: bool,
+    gc: bool,
+    ignore_names: bool,
+    _param: Value,
+) -> Result<(), Error> {
+    let config_path = get_config_path();
+
+    let (config, _digest) = proxmox_offline_mirror::config::config(&config_path)?;
+
+    // Validate up front: with no keep options every per-mirror call would fail with the same
+    // error, producing a pile of identical messages before the final bail.
+    if !keep_options.keeps_something() {
+        bail!("no prune options specified, refusing to remove all snapshots");
+    }
+
+    let mut error_count = 0;
+    // Deduplicate GC by base dir: mirrors commonly share a base directory (and thus a pool),
+    // and running GC once per mirror would re-walk the same tree N times.
+    let mut gc_targets: HashMap<PathBuf, MirrorConfig> = HashMap::new();
+    let mirror_ids: Vec<String> = config
+        .convert_to_typed_array::<MirrorConfig>("mirror")?
+        .into_iter()
+        .map(|mirror| mirror.id)
+        .collect();
+    for mirror_id in mirror_ids {
+        // Read the entry per mirror, for the same reason as `create-all`: the earlier mirrors
+        // of this run can take a long time, and a configuration change made in the meantime
+        // has to apply to the ones still to come.
+        println!("Pruning '{mirror_id}'..");
+        let mirror = match open_mirror(&config_path, &mirror_id, dry_run) {
+            Ok((mirror, _section_config)) => mirror,
+            Err(err) => {
+                error_count += 1;
+                eprintln!("  skipping mirror '{mirror_id}' - {err}");
+                continue;
+            }
+        };
+        match prune::prune_snapshots(&mirror, &keep_options, false, ignore_names) {
+            Ok(_) => {}
+            Err(err) => {
+                error_count += 1;
+                eprintln!("  failed to prune '{mirror_id}' - {err}");
+            }
+        }
+        if gc {
+            gc_targets
+                .entry(pool_dedup_key(&mirror.config().base_dir))
+                .or_insert_with(|| mirror.config().clone());
+        }
+        println!();
+    }
+
+    if dry_run {
+        if !gc_targets.is_empty() {
+            println!(
+                "Dry run: would run garbage collection on {} pool(s).",
+                gc_targets.len()
+            );
+        }
+    } else {
+        for mirror_config in gc_targets.values() {
+            println!(
+                "Running garbage collection on '{}'..",
+                mirror_config.base_dir
+            );
+            match mirror::gc(mirror_config) {
+                Ok((count, bytes)) => {
+                    println!("Removed {count} files totalling {bytes}b");
+                }
+                Err(err) => {
+                    error_count += 1;
+                    eprintln!(
+                        "  garbage collection of '{}' failed - {err}",
+                        mirror_config.base_dir
+                    );
+                }
+            }
+        }
+    }
+
+    if error_count > 0 {
+        bail!("encountered {error_count} error(s) during pruning or garbage collection");
+    }
+
+    Ok(())
+}
+
 pub fn mirror_commands() -> CommandLineInterface {
     let snapshot_cmds = CliCommandMap::new()
         .insert(
@@ -589,6 +756,14 @@ pub fn mirror_commands() -> CommandLineInterface {
         .insert(
             "unname",
             CliCommand::new(&API_METHOD_UNNAME_SNAPSHOT).arg_param(&["id", "name"]),
+        )
+        .insert(
+            "prune",
+            CliCommand::new(&API_METHOD_PRUNE_SNAPSHOTS).arg_param(&["id"]),
+        )
+        .insert(
+            "prune-all",
+            CliCommand::new(&API_METHOD_PRUNE_ALL_SNAPSHOTS),
         );
 
     let cmd_def = CliCommandMap::new()

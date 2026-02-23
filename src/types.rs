@@ -3,10 +3,10 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use anyhow::Error;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use proxmox_schema::{
-    ApiStringFormat, ApiType, ArraySchema, Schema, StringSchema, api, const_regex,
+    ApiStringFormat, ApiType, ArraySchema, IntegerSchema, Schema, StringSchema, api, const_regex,
 };
 use proxmox_serde::{forward_deserialize_to_from_str, forward_serialize_to_display};
 use proxmox_time::{epoch_i64, epoch_to_rfc3339_utc, parse_rfc3339};
@@ -116,6 +116,11 @@ impl Snapshot {
     pub fn now() -> Self {
         Self(epoch_i64())
     }
+
+    /// Returns the underlying epoch timestamp.
+    pub fn epoch(&self) -> i64 {
+        self.0
+    }
 }
 
 impl Display for Snapshot {
@@ -130,6 +135,107 @@ impl FromStr for Snapshot {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Ok(Self(parse_rfc3339(s)?))
+    }
+}
+
+pub const PRUNE_SCHEMA_KEEP_LAST: Schema = IntegerSchema::new("Keep the last <N> snapshots.")
+    .minimum(1)
+    .schema();
+
+pub const PRUNE_SCHEMA_KEEP_HOURLY: Schema =
+    IntegerSchema::new("Keep snapshots for the last <N> different hours.")
+        .minimum(1)
+        .schema();
+
+pub const PRUNE_SCHEMA_KEEP_DAILY: Schema =
+    IntegerSchema::new("Keep snapshots for the last <N> different days.")
+        .minimum(1)
+        .schema();
+
+pub const PRUNE_SCHEMA_KEEP_WEEKLY: Schema =
+    IntegerSchema::new("Keep snapshots for the last <N> different weeks.")
+        .minimum(1)
+        .schema();
+
+pub const PRUNE_SCHEMA_KEEP_MONTHLY: Schema =
+    IntegerSchema::new("Keep snapshots for the last <N> different months.")
+        .minimum(1)
+        .schema();
+
+pub const PRUNE_SCHEMA_KEEP_YEARLY: Schema =
+    IntegerSchema::new("Keep snapshots for the last <N> different years.")
+        .minimum(1)
+        .schema();
+
+/// Pruning retention options.
+///
+/// At least one option must be set for pruning to do anything, the prune functions refuse an
+/// all-unset set of options instead of treating it as "remove everything".
+///
+/// Bucket boundaries are evaluated in UTC (matching the snapshot directory names, which use
+/// `Z`-suffixed RFC 3339 timestamps). This keeps retention deterministic across host timezone
+/// changes; in a tz that is many hours off UTC, weekly/monthly buckets may straddle the
+/// local-calendar boundary by a few hours.
+#[api(
+    properties: {
+        "keep-last": {
+            schema: PRUNE_SCHEMA_KEEP_LAST,
+            optional: true,
+        },
+        "keep-hourly": {
+            schema: PRUNE_SCHEMA_KEEP_HOURLY,
+            optional: true,
+        },
+        "keep-daily": {
+            schema: PRUNE_SCHEMA_KEEP_DAILY,
+            optional: true,
+        },
+        "keep-weekly": {
+            schema: PRUNE_SCHEMA_KEEP_WEEKLY,
+            optional: true,
+        },
+        "keep-monthly": {
+            schema: PRUNE_SCHEMA_KEEP_MONTHLY,
+            optional: true,
+        },
+        "keep-yearly": {
+            schema: PRUNE_SCHEMA_KEEP_YEARLY,
+            optional: true,
+        },
+    }
+)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct PruneOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_last: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_hourly: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_daily: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_weekly: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_monthly: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_yearly: Option<usize>,
+}
+
+impl PruneOptions {
+    /// Returns true if at least one keep option was explicitly specified, regardless of value.
+    ///
+    /// This deliberately diverges from PBS's `KeepOptions::keeps_something` (which sums the values
+    /// and checks `> 0`): here an explicit `--keep-last 0` counts as a deliberate "keep nothing"
+    /// and proceeds through the normal pruning path instead of being rejected as if no option was
+    /// given. The CLI enforces `minimum: 1` on each option, so the zero case is reachable only via
+    /// the library API (covered by `test_prune_explicit_zero_keep_last`).
+    pub fn keeps_something(&self) -> bool {
+        self.keep_last.is_some()
+            || self.keep_hourly.is_some()
+            || self.keep_daily.is_some()
+            || self.keep_weekly.is_some()
+            || self.keep_monthly.is_some()
+            || self.keep_yearly.is_some()
     }
 }
 

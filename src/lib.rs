@@ -28,6 +28,8 @@ pub mod helpers;
 pub mod medium;
 /// Operations concerning a mirror.
 pub mod mirror;
+/// Snapshot retention policy.
+pub mod prune;
 /// Snapshot names and the latest-snapshot symlink.
 pub mod snapshot_name;
 /// Operations concerning subscription keys.

@@ -44,12 +44,12 @@ const MIRROR_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 /// A mirror's configuration entry together with its held lifecycle lock.
 ///
 /// Every operation that changes which snapshots a mirror has, or what its symlinks mean, works
-/// from one of these instead of from a bare [`MirrorConfig`]: creation, removal, naming and
-/// unnaming, removing the whole mirror, and the lifecycle fields of a configuration update. They
-/// all read the mirror configuration and the set of names to decide what to do, so two of them
-/// running at once could act on a state that the other has already replaced. The lock is taken
-/// before any pool lock, and the entry carried here is the one to decide from: it was read while
-/// the lock was held, so no configuration update can have replaced it since.
+/// from one of these instead of from a bare [`MirrorConfig`]: creation, removal, pruning, naming
+/// and unnaming, removing the whole mirror, and the lifecycle fields of a configuration update.
+/// They all read the mirror configuration and the set of names to decide what to do, so two of
+/// them running at once could act on a state that the other has already replaced. The lock is
+/// taken before any pool lock, and the entry carried here is the one to decide from: it was read
+/// while the lock was held, so no configuration update can have replaced it since.
 ///
 /// The pool lock cannot fill this role. It is shared during a snapshot creation, on purpose, so
 /// that mirrors sharing one pool can be updated at the same time. That leaves the parts which
@@ -601,9 +601,9 @@ pub fn init(config: &MirrorConfig) -> Result<(), Error> {
 
 /// Destroy a mirror (by destroying the corresponding pool's link dir followed by GC).
 ///
-/// This removes every snapshot at once, so it must not run while a creation or removal is working
-/// on the same mirror, which the lifecycle lock rules out. `config mirror remove` holds that lock
-/// for the whole operation, which covers the configuration entry as well.
+/// This removes every snapshot at once, so it must not run while a creation, removal or prune is
+/// working on the same mirror, which the lifecycle lock rules out. `config mirror remove` holds
+/// that lock for the whole operation, which covers the configuration entry as well.
 pub fn destroy(mirror: &LockedMirror) -> Result<(), Error> {
     restore_link_dir(mirror)?;
     let pool: Pool = pool(mirror)?;

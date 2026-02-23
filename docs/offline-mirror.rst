@@ -73,7 +73,7 @@ seconds for the first to finish. If the first is still running, the second fails
 different mirrors can be created in parallel, even when they share a base directory.
 
 The same lock protects other operations that change a mirror's snapshots or symlinks: removing,
-naming, and unnaming snapshots; removing the mirror; and changing its base directory or
+naming, unnaming, and pruning snapshots; removing the mirror; and changing its base directory or
 latest-symlink settings. These operations also wait up to five seconds for the lock, then fail if
 the mirror is still busy. Since snapshot creation can take hours, schedule operations for the same
 mirror so they do not overlap.
@@ -227,12 +227,86 @@ their contents.
    ``<product>-dbgsym`` at ``https://dbgsym.proxmox.com/debian/<product>``, for example
    ``pve-dbgsym`` at ``https://dbgsym.proxmox.com/debian/pve``.
 
+Pruning Snapshots
+-----------------
+
+Over time, many snapshots accumulate. The ``prune`` command removes old snapshots based on
+configurable retention rules, similar to `Proxmox Backup Server
+<https://pbs.proxmox.com/docs/maintenance.html#pruning-and-removing-backups>`_:
+
+.. code-block:: console
+
+  proxmox-offline-mirror mirror snapshot prune debian-bookworm-security \
+    --keep-last 3 --keep-daily 7 --keep-weekly 4 --keep-monthly 6
+
+The available retention options are:
+
+``--keep-last N``
+  Keep the N most recent snapshots regardless of age.
+
+``--keep-hourly N``
+  Keep snapshots for the last N different hours. If there is more than one snapshot for a single
+  hour, only the latest is kept.
+
+``--keep-daily N``
+  Keep snapshots for the last N different days. If there is more than one snapshot for a single
+  day, only the latest is kept.
+
+``--keep-weekly N``
+  Keep snapshots for the last N different ISO weeks. If there is more than one snapshot for a
+  single week, only the latest is kept.
+
+``--keep-monthly N``
+  Keep snapshots for the last N different months. If there is more than one snapshot for a single
+  month, only the latest is kept.
+
+``--keep-yearly N``
+  Keep snapshots for the last N different years. If there is more than one snapshot for a single
+  year, only the latest is kept.
+
+At least one ``--keep-*`` option must be set. Rules are applied in the order listed above. Each
+time-based rule skips periods in which an earlier rule already kept a snapshot. For example,
+``--keep-last 1 --keep-daily 1`` keeps the newest snapshot and the latest snapshot from the most
+recent earlier day that contains one.
+
+Only periods containing snapshots count toward the limits. If the only snapshot is three years
+old, ``--keep-hourly 1`` still keeps it. Period boundaries use UTC, like the snapshot timestamps,
+and may therefore differ from local calendar boundaries.
+
+Named snapshots are protected by default and do not count toward the retention limits. Use
+``--ignore-names`` to apply the retention rules to them as well. The latest-snapshot symlink's
+target is always protected, even if newer snapshots were created with ``--latest-symlink false``.
+These protections and the combination of rules can retain more than one snapshot from a period.
+
+Use ``--dry-run`` to preview what would be kept or removed:
+
+.. code-block:: console
+
+  proxmox-offline-mirror mirror snapshot prune debian-bookworm-security \
+    --keep-daily 7 --dry-run
+
+Use ``--gc`` to automatically run garbage collection after pruning:
+
+.. code-block:: console
+
+  proxmox-offline-mirror mirror snapshot prune debian-bookworm-security \
+    --keep-last 5 --gc
+
+To prune all configured mirrors at once:
+
+.. code-block:: console
+
+  proxmox-offline-mirror mirror snapshot prune-all --keep-daily 7 --keep-weekly 4
+
+Pruning uses the per-mirror lock described above and fails if it cannot acquire the lock within
+five seconds. ``prune-all`` skips a busy mirror, continues with the others, and exits with an error.
+A dry run does not acquire the lock.
+
 Space Management
 ----------------
 
-After removing a snapshot with ``proxmox-offline-mirror mirror snapshot remove``, a
-``proxmox-offline-mirror mirror gc`` invocation is needed to trigger the garbage collection to
-actually remove any contents from the underlying hard link pool that are no longer needed.
+Removing snapshots, with ``mirror snapshot remove`` or by pruning without ``--gc``, does not free
+disk space by itself. Run ``mirror gc`` to delete the pool files that no snapshot uses anymore.
 
 Global Options
 --------------

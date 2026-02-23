@@ -775,6 +775,8 @@ subtest "snapshot lifecycle operations serialize per mirror" => sub {
     my $busy = qr/another snapshot operation is probably still running/;
     pom_fails("mirror snapshot remove test-mirror '$victim'",
         "snapshot removal takes the per-mirror lock", $busy);
+    pom_fails("mirror snapshot prune test-mirror --keep-last 1",
+        "pruning takes the per-mirror lock", $busy);
     pom_fails("mirror snapshot name test-mirror '$victim' locked-out",
         "naming a snapshot takes the per-mirror lock", $busy);
     pom_fails("config mirror update --id test-mirror --latest-symlink-name current",
@@ -794,6 +796,9 @@ subtest "snapshot lifecycle operations serialize per mirror" => sub {
     pom_fails("medium sync lock-medium", "a medium sync takes the per-mirror lock", $busy);
     pom_ok("config media remove --id lock-medium --remove-data true");
 
+    # a dry run decides nothing and changes nothing, so it deliberately stays lock-free
+    pom_ok("mirror snapshot prune test-mirror --keep-last 1 --dry-run");
+    pass("a prune dry run still works while the lock is held");
     close($fh);
 
     # nothing above may have taken effect
@@ -930,6 +935,70 @@ subtest "config update rejects unusable latest-symlink changes" => sub {
 
 # no more snapshot creates needed, stop the HTTP server
 stop_http_server();
+
+subtest "snapshot pruning" => sub {
+    # Derive the starting count instead of hard-coding it: the suite is a sequential pipeline, so
+    # a hard-coded number silently couples this subtest to how many snapshots every earlier one
+    # happens to leave behind.
+    $out = pom_ok("mirror snapshot list test-mirror");
+    my ($before) = $out =~ /(\d+) snapshots/;
+    cmp_ok($before, '>=', 3, "several snapshots before pruning");
+
+    # dry-run should not remove anything
+    $out = pom_ok("mirror snapshot prune test-mirror --keep-last 1 --dry-run");
+    like($out, qr/keep-last/, "dry-run shows keep reasons");
+
+    $out = pom_ok("mirror snapshot list test-mirror");
+    ($snap_count) = $out =~ /(\d+) snapshots/;
+    is($snap_count, $before, "dry-run did not remove snapshots");
+
+    # --keep-last 1 keeps the newest snapshot, and snap3 stays protected by its 'tagged' name,
+    # so exactly those two survive no matter how many the earlier subtests left behind
+    pom_ok("mirror snapshot prune test-mirror --keep-last 1");
+    $out = pom_ok("mirror snapshot list test-mirror");
+    ($snap_count) = $out =~ /(\d+) snapshots/;
+    is($snap_count, 2, "prune kept keep-last plus named snapshot");
+    like($out, qr/tagged/, "named snapshot survived pruning");
+    unlike($out, qr/\Q$snap1\E/, "oldest unnamed snapshot was pruned");
+};
+
+subtest "prune keeps what the latest symlink serves" => sub {
+    # After a creation that left the latest symlink alone, the snapshot it serves is no longer the
+    # newest one. Pruning keeps it all the same: removing it would move the stable path, or take
+    # it away, while the newer snapshot was kept off it on purpose.
+    my $lbase = "$testdir/prune-latest";
+    pom_ok("config mirror add"
+        . " --id prune-latest"
+        . " --repository '$repo'"
+        . " --key-path '$key'"
+        . " --architectures amd64"
+        . " --base-dir '$lbase'"
+        . " --verify false"
+        . " --sync false");
+    my $ldir = "$lbase/prune-latest";
+    my ($s1, $s2, $t) = ('2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z', '2026-01-03T00:00:00Z');
+    make_path("$ldir/$s1", "$ldir/$s2", "$ldir/$t");
+    symlink($s2, "$ldir/last") or die "symlink: $!\n";
+
+    $out = pom_ok("mirror snapshot prune prune-latest --keep-last 1 --dry-run");
+    like($out, qr/^keep:\s+\Q$t\E \(keep-last\)$/m, "the newest snapshot is kept by the option");
+    like($out, qr/^keep:\s+\Q$s2\E \(latest-symlink\)$/m, "the served one for the symlink");
+    like($out, qr/^remove: \Q$s1\E$/m, "and the rest goes");
+
+    pom_ok("mirror snapshot prune prune-latest --keep-last 1");
+    ok(!-d "$ldir/$s1", "the unprotected snapshot is gone");
+    ok(-d "$ldir/$s2", "the served one is still there");
+    is(readlink("$ldir/last"), $s2, "and still served");
+
+    # A symlink made by hand may use an absolute target for the same snapshot, which serves it
+    # all the same, and so has to protect it all the same.
+    unlink("$ldir/last") or die "unlink: $!\n";
+    symlink(abs_path("$ldir/$s2"), "$ldir/last") or die "symlink: $!\n";
+    $out = pom_ok("mirror snapshot prune prune-latest --keep-last 1 --dry-run");
+    like($out, qr/^keep:\s+\Q$s2\E \(latest-symlink\)$/m, "an absolute target is protected too");
+
+    pom_ok("config mirror remove --id prune-latest --remove-data true");
+};
 
 subtest "removal decides from the configuration read under the lock" => sub {
     # The lock file lives below the base directory, so the configuration entry has to be read
@@ -1072,6 +1141,133 @@ subtest "error handling" => sub {
         "mirror snapshot list no-such-mirror", "nonexistent mirror ID fails",
         qr/no such mirror 'no-such-mirror'/,
     );
+
+    # prune without any keep options
+    pom_fails(
+        "mirror snapshot prune test-mirror", "prune without keep options fails",
+        qr/no prune options specified/,
+    );
+};
+
+subtest "prune decides after taking the lifecycle lock" => sub {
+    # Pruning must not read the snapshot list before it holds the lock. A removal finishing in
+    # between would leave it deciding over a snapshot that is already gone: with --keep-last 1
+    # it keeps the one that went and removes the last survivor, ending up with none.
+    #
+    # Built by hand on a mirror of its own: the decision only needs directories and a pool, and
+    # an isolated mirror keeps the snapshot counts of the other subtests untouched.
+    my $obase = "$testdir/prune-order";
+    pom_ok("config mirror add"
+        . " --id order-mirror"
+        . " --repository '$repo'"
+        . " --key-path '$key'"
+        . " --architectures amd64"
+        . " --base-dir '$obase'"
+        . " --verify false"
+        . " --sync false");
+    my $odir = "$obase/order-mirror";
+    make_path("$odir/2026-01-01T00:00:00Z", "$odir/2026-01-02T00:00:00Z");
+    symlink('2026-01-02T00:00:00Z', "$odir/last") or die "symlink: $!\n";
+
+    # Hold the exclusive pool lock in a child, so that the parked removal below keeps its
+    # per-mirror lock until this side lets the child go. The child reports through a pipe once it
+    # actually holds the lock and waits on a second one for the release, so every step below
+    # waits for the state it needs rather than for a duration that happens to be long enough.
+    pipe(my $ready_r, my $ready_w) or die "pipe: $!\n";
+    pipe(my $release_r, my $release_w) or die "pipe: $!\n";
+    my $holder = fork();
+    die "fork: $!\n" unless defined $holder;
+    if ($holder == 0) {
+        close($ready_r);
+        close($release_w);
+        open(my $lock, '>>', "$obase/.pool/.lock") or POSIX::_exit(1);
+        flock($lock, 2) or POSIX::_exit(1);
+        syswrite($ready_w, 'x') or POSIX::_exit(1);
+        sysread($release_r, my $release, 1);
+        POSIX::_exit(0);
+    }
+    close($ready_w);
+    close($release_r);
+    my $signal = '';
+    sysread($ready_r, $signal, 1);
+    close($ready_r);
+    is($signal, 'x', "the pool lock holder reported that it holds the lock");
+
+    # Park the removal behind that pool lock, with the per-mirror lock already in its hands.
+    # This fork shares the parent's descriptors, but perl sets close-on-exec, so the child has
+    # to acquire both locks itself.
+    my $remover = fork();
+    die "fork: $!\n" unless defined $remover;
+    if ($remover == 0) {
+        open(STDOUT, '>', "$testdir/prune-order-remove.log") or POSIX::_exit(1);
+        open(STDERR, '>&', \*STDOUT) or POSIX::_exit(1);
+        exec($pom_bin, 'mirror', 'snapshot', 'remove', 'order-mirror', '2026-01-02T00:00:00Z')
+            or POSIX::_exit(127);
+    }
+
+    # Probe the per-mirror lock until the removal owns it. Taking it here when it is still free
+    # only costs the removal another attempt, and tells us it has not got there yet.
+    my $parked = 0;
+    for (1 .. 200) {
+        open(my $probe, '>>', "$obase/.order-mirror.lck") or die "open probe: $!\n";
+        if (flock($probe, 2 | 4)) {
+            flock($probe, 8);
+            close($probe);
+            Time::HiRes::sleep(0.05);
+        } else {
+            close($probe);
+            $parked = 1;
+            last;
+        }
+    }
+    ok($parked, "the parked removal holds the per-mirror lock");
+
+    # The prune has to wait for that lock and only list the snapshots afterwards. Start it,
+    # wait until it has the lock file open, and only then let the removal finish: the two are
+    # known to overlap that way, however long either takes to start.
+    my $pruner = fork();
+    die "fork: $!\n" unless defined $pruner;
+    if ($pruner == 0) {
+        open(STDOUT, '>', "$testdir/prune-order-prune.log") or POSIX::_exit(1);
+        open(STDERR, '>&', \*STDOUT) or POSIX::_exit(1);
+        exec($pom_bin, 'mirror', 'snapshot', 'prune', 'order-mirror', '--keep-last', '1')
+            or POSIX::_exit(127);
+    }
+    my $lock_path = abs_path("$obase/.order-mirror.lck");
+    my $waiting = 0;
+    for (1 .. 1000) {
+        if (grep { (readlink($_) // '') eq $lock_path } glob("/proc/$pruner/fd/*")) {
+            $waiting = 1;
+            last;
+        }
+        Time::HiRes::sleep(0.01);
+    }
+    ok($waiting, "the prune waits for the per-mirror lock");
+    syswrite($release_w, 'x') or die "write: $!\n";
+    close($release_w);
+
+    waitpid($pruner, 0);
+    my $prune_rc = $?;
+    waitpid($remover, 0);
+    my $remove_rc = $?;
+    waitpid($holder, 0);
+    my $holder_rc = $?;
+    my $prune_out = PVE::Tools::file_get_contents("$testdir/prune-order-prune.log");
+
+    is($holder_rc, 0, "the pool lock holder exited cleanly");
+    is($remove_rc, 0, "the parked removal completed");
+    is($prune_rc, 0, "the prune got the lock and ran, rather than timing out");
+
+    unlike($prune_out, qr/2026-01-02T00:00:00Z/,
+        "the prune decision does not mention the removed snapshot");
+    like($prune_out, qr/keep:\s+2026-01-01T00:00:00Z/,
+        "it decided over the snapshot that actually survived");
+    my @left = grep { !-l $_ } glob("$odir/*");
+    is(scalar(@left), 1, "--keep-last 1 left exactly one snapshot");
+    is(readlink("$odir/last") // 'MISSING', '2026-01-01T00:00:00Z',
+        "the latest symlink points at the survivor");
+
+    pom_ok("config mirror remove --id order-mirror --remove-data true");
 };
 
 subtest "mirror removal" => sub {
