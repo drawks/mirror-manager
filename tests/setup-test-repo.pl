@@ -15,6 +15,9 @@
 #   setup-test-repo.pl <output-dir> --add-source <name> <version>
 #     Add a source package (dsc, orig and debian tarball) and regenerate the Sources index. Two
 #     versions with the same upstream part share one orig tarball, like in a real archive.
+#   setup-test-repo.pl <output-dir> --regenerate
+#     Regenerate the indices and the Release file and re-sign it, for files that were added to
+#     or removed from the repository's dists tree directly.
 #
 # Modifiers for either of the two, to produce metadata that is signed but inconsistent:
 #   --stale-uncompressed-index
@@ -33,17 +36,19 @@ use File::Temp qw(tempdir);
 use PVE::Tools qw(run_command file_set_contents file_get_contents);
 
 my $usage = "Usage: $0 <output-dir>"
-    . " [--add-package <name> <version> | --add-source <name> <version>]"
+    . " [--add-package <name> <version> | --add-source <name> <version> | --regenerate]"
     . " [--stale-uncompressed-index] [--forge-sha256 <package> <hex>]\n";
 my $outdir = shift @ARGV // die $usage;
 
-my ($add_name, $add_version, $add_source, $stale_uncompressed_index, %forge_sha256);
+my ($add_name, $add_version, $add_source, $regenerate, $stale_uncompressed_index, %forge_sha256);
 while (@ARGV) {
     my $flag = shift @ARGV;
     if ($flag eq '--add-package' || $flag eq '--add-source') {
         $add_name = shift @ARGV // die "$flag requires <name> <version>\n";
         $add_version = shift @ARGV // die "$flag requires <name> <version>\n";
         $add_source = $flag eq '--add-source';
+    } elsif ($flag eq '--regenerate') {
+        $regenerate = 1;
     } elsif ($flag eq '--stale-uncompressed-index') {
         $stale_uncompressed_index = 1;
     } elsif ($flag eq '--forge-sha256') {
@@ -273,6 +278,11 @@ sub regenerate_repo() {
         ],
         quiet => 1,
     );
+}
+
+if ($regenerate) {
+    regenerate_repo();
+    exit 0;
 }
 
 if (defined $add_name) {

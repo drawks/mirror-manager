@@ -22,6 +22,7 @@ use proxmox_offline_mirror::helpers::tty::{
 };
 use proxmox_offline_mirror::medium::MIRROR_STATE_FILE;
 use proxmox_offline_mirror::mirror;
+use proxmox_offline_mirror::types::VerifyMode;
 use proxmox_offline_mirror::types::{MEDIA_ID_SCHEMA, MIRROR_ID_SCHEMA};
 
 mod proxmox_offline_mirror_cmds;
@@ -204,6 +205,18 @@ fn derive_debian_repo(
     let suggested_id = format!("debian_{release}_{variant}");
 
     Ok((url, key.to_string(), suggested_id, filters))
+}
+
+fn read_verify_mode_from_tty(query: &str) -> Result<VerifyMode, Error> {
+    let choices = [
+        (VerifyMode::None, "none - trust existing files"),
+        (VerifyMode::Size, "size - check file sizes (recommended)"),
+        (
+            VerifyMode::Full,
+            "full - verify the checksum of every file (reads all of them on every run)",
+        ),
+    ];
+    Ok(*read_selection_from_tty(query, &choices, Some(1))?)
 }
 
 fn action_add_mirror(config: &SectionConfigData) -> Result<Vec<MirrorConfig>, Error> {
@@ -467,10 +480,7 @@ fn action_add_mirror(config: &SectionConfigData) -> Result<Vec<MirrorConfig>, Er
         }
     };
 
-    let verify = read_bool_from_tty(
-        "Should already mirrored files be re-verified when updating the mirror? (io-intensive!)",
-        Some(true),
-    )?;
+    let verify = read_verify_mode_from_tty("Verification mode for already mirrored files:")?;
     let sync = read_bool_from_tty(
         "Should newly written files be written using FSYNC to ensure crash-consistency? (io-intensive!)",
         Some(true),
@@ -489,7 +499,7 @@ fn action_add_mirror(config: &SectionConfigData) -> Result<Vec<MirrorConfig>, Er
                 repository,
                 architectures: architectures.clone(),
                 key_path,
-                verify,
+                verify_mode: verify,
                 sync,
                 base_dir: base_dir.clone(),
                 use_subscription: None,
@@ -508,7 +518,7 @@ fn action_add_mirror(config: &SectionConfigData) -> Result<Vec<MirrorConfig>, Er
         repository,
         architectures,
         key_path,
-        verify,
+        verify_mode: verify,
         sync,
         base_dir,
         use_subscription,
@@ -671,10 +681,7 @@ fn action_add_medium(config: &SectionConfigData) -> Result<MediaConfig, Error> {
         }
     }
 
-    let verify = read_bool_from_tty(
-        "Should mirrored files be re-verified when updating the medium? (io-intensive!)",
-        Some(true),
-    )?;
+    let verify = read_verify_mode_from_tty("Verification mode for already synced files:")?;
     let sync = read_bool_from_tty(
         "Should newly written files be written using FSYNC to ensure crash-consistency? (io-intensive!)",
         Some(true),
@@ -684,7 +691,7 @@ fn action_add_medium(config: &SectionConfigData) -> Result<MediaConfig, Error> {
         id,
         mountpoint,
         mirrors: selected_mirrors,
-        verify,
+        verify_mode: verify,
         sync,
     })
 }

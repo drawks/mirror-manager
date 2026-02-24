@@ -24,14 +24,16 @@ sequoia-openpgp = "2"
 walkdir = "2.5"
 xz2 = "0.1"
 
+# the per-property alias of #[api] needs 1.6, proxmox-schema itself only requires 1.5
+proxmox-api-macro = "1.6"
 proxmox-apt = "1.0"
 proxmox-apt-api-types = "3.0"
 proxmox-async = "0.5"
 proxmox-base64 = "1"
 proxmox-http = { version = "1", features = [ "client-sync", "client-trait" ]}
 proxmox-router = { version = "3.2.9", features = [ "cli" ], default-features = false }
-proxmox-schema = { version = "5", features = [ "api-macro" ] }
-proxmox-section-config = "3"
+proxmox-schema = { version = "5.3.0", features = [ "api-macro" ] }
+proxmox-section-config = "3.2.0"
 proxmox-serde = "1"
 proxmox-subscription = { version = "1.0.2", features = [ "api-types" ] }
 proxmox-sys = { version = "1", features = [ "timer" ] }

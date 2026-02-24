@@ -33,7 +33,7 @@ following command can be used:
    --repository 'deb http://deb.debian.org/debian-security bookworm-security main contrib non-free' \
    --key-path /etc/apt/trusted.gpg.d/debian-archive-bookworm-security-automatic.gpg \
    --sync true \
-   --verify true \
+   --verify-mode size \
    --base-dir /path/to/mirror/base-dir
 
 .. note:: The `base-dir` directory can be shared by mirrors for repositories that have common
@@ -77,6 +77,41 @@ naming, unnaming, and pruning snapshots; removing the mirror; and changing its b
 latest-symlink settings. These operations also wait up to five seconds for the lock, then fail if
 the mirror is still busy. Since snapshot creation can take hours, schedule operations for the same
 mirror so they do not overlap.
+
+Verify Mode
+-----------
+
+The ``--verify-mode`` option controls how snapshot creation checks files reused from the pool.
+Newly downloaded files are always checked against the checksums provided by the repository. Three
+modes are available:
+
+``none``
+  Only check that the file exists. This is the fastest mode, but it does not detect damaged files.
+
+``size``
+  Also check that the file size matches the repository index. This detects truncated files at
+  negligible cost and is the recommended mode.
+
+``full``
+  Read every reused file and verify its checksums. This is the most thorough mode, but it can read
+  tens of gigabytes when creating a snapshot of a large repository, even if nothing has changed.
+
+A file that fails verification is downloaded again to repair its existing pool entry. Because
+snapshots use hard links to pool entries, this also repairs the file in older snapshots that
+reference the same entry.
+
+The previous boolean option, ``verify``, is still accepted as an alias: ``true`` means ``full`` and
+``false`` means ``none``, so existing configurations keep their behavior. On the command line, the
+alias requires an explicit value. Use ``--verify true`` or ``--verify-mode full`` instead of a bare
+``--verify``. To switch an existing mirror to ``size`` mode:
+
+.. code-block:: console
+
+  proxmox-offline-mirror config mirror update --id debian-bookworm-security \
+    --verify-mode size
+
+For on-demand full integrity checks without changing the configured mode, use the
+``mirror verify`` command (see below).
 
 Request Timeouts
 ----------------

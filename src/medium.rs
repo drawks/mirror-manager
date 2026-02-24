@@ -411,7 +411,7 @@ pub fn sync(
         let source_pool: Pool = pool(&mirror)?;
         source_pool
             .lock_shared()?
-            .sync_pool(&target_pool, medium.verify, medium.sync)?;
+            .sync_pool(&target_pool, medium.verify_mode, medium.sync)?;
 
         state
             .mirrors

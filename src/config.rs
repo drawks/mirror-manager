@@ -13,7 +13,7 @@ use proxmox_sys::fs::{CreateOptions, replace_file};
 
 use crate::types::{
     DEFAULT_LATEST_SYMLINK_NAME, LATEST_SYMLINK_NAME_SCHEMA, MEDIA_ID_SCHEMA, MIRROR_ID_SCHEMA,
-    PROXMOX_SERVER_ID_SCHEMA, PROXMOX_SUBSCRIPTION_KEY_SCHEMA,
+    PROXMOX_SERVER_ID_SCHEMA, PROXMOX_SUBSCRIPTION_KEY_SCHEMA, VerifyMode,
 };
 
 // A field of type `ProductType` gets that type's schema, whose description only names the type,
@@ -114,9 +114,11 @@ pub struct WeakCryptoConfig {
         "key-path": {
             type: String,
         },
-        verify: {
-            type: bool,
+        "verify-mode": {
+            type: String,
+            description: "How to check files already in the pool: none, size, or full (checksum). Also accepts true (full) and false (none) for compatibility.",
         },
+        verify: { alias: "verify-mode" },
         sync: {
             type: bool,
         },
@@ -169,8 +171,8 @@ pub struct MirrorConfig {
     pub base_dir: String,
     /// Path to public key file for verifying repository integrity.
     pub key_path: String,
-    /// Whether to verify existing files or assume they are valid (IO-intensive).
-    pub verify: bool,
+    /// Verification mode for cached files (none, size, full).
+    pub verify_mode: VerifyMode,
     /// Whether to write new files using FSYNC.
     pub sync: bool,
     /// Use subscription key to access (required for Proxmox Enterprise repositories).
@@ -245,9 +247,11 @@ impl MirrorConfig {
         mountpoint: {
             type: String,
         },
-        verify: {
-            type: bool,
+        "verify-mode": {
+            type: String,
+            description: "How to check files already in the pool: none, size, or full (checksum). Also accepts true (full) and false (none) for compatibility.",
         },
+        verify: { alias: "verify-mode" },
         sync: {
             type: bool,
         },
@@ -270,8 +274,8 @@ pub struct MediaConfig {
     pub mountpoint: String,
     /// IDs of the mirrors to sync to the medium.
     pub mirrors: Vec<String>,
-    /// Whether to verify existing files or assume they are valid (IO-intensive).
-    pub verify: bool,
+    /// Verification mode for cached files (none, size, full).
+    pub verify_mode: VerifyMode,
     /// Whether to write new files using FSYNC.
     pub sync: bool,
 }
@@ -404,8 +408,27 @@ pub fn config(path: &str) -> Result<(SectionConfigData, [u8; 32]), Error> {
     let content = proxmox_sys::fs::file_read_optional_string(path)?.unwrap_or_default();
 
     let digest = openssl::sha::sha256(content.as_bytes());
-    let data = CONFIG.parse(path, &content)?;
+    let mut data = CONFIG.parse(path, &content)?;
+    normalize_verify_mode(&mut data);
     Ok((data, digest))
+}
+
+/// Store `verify-mode` under its mode name.
+///
+/// The `verify` alias of older configuration files renames the key but keeps its boolean value,
+/// which the typed entry maps to a mode. Left as it is, it would be written back unchanged by the
+/// next update of any entry, and the raw and the typed view of the same entry would disagree.
+fn normalize_verify_mode(data: &mut SectionConfigData) {
+    for (section_type, value) in data.sections.values_mut() {
+        if matches!(section_type.as_str(), "mirror" | "medium")
+            && let Some(mode) = value
+                .get("verify-mode")
+                .and_then(|mode| mode.as_str())
+                .and_then(|mode| mode.parse::<VerifyMode>().ok())
+        {
+            value["verify-mode"] = mode.to_string().into();
+        }
+    }
 }
 
 /// Write config (and verify data matches schema!)

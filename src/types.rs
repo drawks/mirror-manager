@@ -2,14 +2,61 @@ use std::fmt::Display;
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use anyhow::Error;
+use anyhow::{Error, bail};
 use serde::{Deserialize, Serialize};
 
 use proxmox_schema::{
-    ApiStringFormat, ApiType, ArraySchema, IntegerSchema, Schema, StringSchema, api, const_regex,
+    ApiStringFormat, ApiType, ArraySchema, IntegerSchema, Schema, StringSchema, Updater, api,
+    const_regex,
 };
 use proxmox_serde::{forward_deserialize_to_from_str, forward_serialize_to_display};
 use proxmox_time::{epoch_i64, epoch_to_rfc3339_utc, parse_rfc3339};
+
+/// Verification mode for cached pool files.
+#[api(type: String)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Updater)]
+pub enum VerifyMode {
+    /// No verification of existing files.
+    None,
+    /// Check file size only (cheap).
+    Size,
+    /// Full checksum verification (IO-intensive).
+    Full,
+}
+
+impl VerifyMode {
+    pub fn needs_full_verify(&self) -> bool {
+        matches!(self, VerifyMode::Full)
+    }
+}
+
+impl Display for VerifyMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            VerifyMode::None => f.write_str("none"),
+            VerifyMode::Size => f.write_str("size"),
+            VerifyMode::Full => f.write_str("full"),
+        }
+    }
+}
+
+impl FromStr for VerifyMode {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        // accept every spelling the boolean schema parser did for the legacy `verify` option,
+        // existing configs must keep parsing
+        match s.to_ascii_lowercase().as_str() {
+            "none" | "false" | "no" | "off" | "0" => Ok(VerifyMode::None),
+            "size" => Ok(VerifyMode::Size),
+            "full" | "true" | "yes" | "on" | "1" => Ok(VerifyMode::Full),
+            _ => bail!("unknown verify mode '{s}' (expected none, size, or full)"),
+        }
+    }
+}
+
+forward_serialize_to_display!(VerifyMode);
+forward_deserialize_to_from_str!(VerifyMode);
 
 #[rustfmt::skip]
 #[macro_export]

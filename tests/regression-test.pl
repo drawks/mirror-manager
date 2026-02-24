@@ -204,7 +204,7 @@ subtest "config management" => sub {
         . " --architectures amd64"
         . " --architectures all"
         . " --base-dir '$base'"
-        . " --verify true"
+        . " --verify-mode size"
         . " --sync false");
     ok(-f $config, "config file created");
 
@@ -220,6 +220,45 @@ subtest "config management" => sub {
     like($out, qr/testing main/, "mirror show has repository");
 };
 
+subtest "legacy verify-bool config compat" => sub {
+    # Configs written by the released binary used `verify = true|false`. The option is now named
+    # `verify-mode`, with `verify` kept as a deprecated property alias and `VerifyMode::from_str`
+    # mapping the old bool spellings (true -> full, false -> none). Old lines must still load,
+    # with the key canonicalized to `verify-mode` and the value to a mode name.
+    my $legacy_cfg = "$testdir/legacy.cfg";
+    my %spellings = (
+        true => 'full', yes => 'full', 1 => 'full', false => 'none', no => 'none', 0 => 'none',
+    );
+    open(my $fh, '>', $legacy_cfg) or die "open: $!\n";
+    for my $spelling (sort keys %spellings) {
+        print {$fh} "mirror: legacy-$spelling\n"
+            . "\tarchitectures amd64\n"
+            . "\tbase-dir $base\n"
+            . "\tkey-path $key\n"
+            . "\trepository $repo\n"
+            . "\tsync false\n"
+            . "\tverify $spelling\n\n";
+    }
+    close($fh);
+
+    local $ENV{PROXMOX_OFFLINE_MIRROR_CONFIG} = $legacy_cfg;
+    $out = pom_ok("config mirror list");
+    like($out, qr/legacy-true/, "legacy 'verify' config loaded via alias");
+    for my $spelling (sort keys %spellings) {
+        $out = pom_ok("config mirror show --id legacy-$spelling --output-format json-pretty");
+        like($out, qr/"verify-mode": "$spellings{$spelling}"/,
+            "verify $spelling maps to $spellings{$spelling}");
+        unlike($out, qr/"verify":/, "old verify key not emitted");
+    }
+
+    # Writing the configuration back, as any update does, stores the mode names for every entry,
+    # not only the updated one: the old spellings would otherwise live on under the new key.
+    pom_ok("config mirror update --id legacy-true --sync true");
+    my $written = PVE::Tools::file_get_contents($legacy_cfg);
+    unlike($written, qr/^\tverify /m, "the old key is not written back");
+    unlike($written, qr/^\tverify-mode (?!full$|none$)/m, "nor is an old spelling under the new key");
+};
+
 subtest "signature verification rejects wrong key" => sub {
     # Point a mirror at the same repo but configure an unrelated key that did NOT sign it; the
     # Release/InRelease signature check must fail, so snapshot creation must fail. This guards the
@@ -233,6 +272,9 @@ subtest "signature verification rejects wrong key" => sub {
         . " --base-dir '$base'"
         . " --verify true"
         . " --sync false");
+    # the old option name is an alias that takes the old boolean spellings, with a value
+    $out = pom_ok("config mirror show --id wrong-key-mirror --output-format json-pretty");
+    like($out, qr/"verify-mode": "full"/, "--verify true on the command line maps to full");
     pom_fails(
         "mirror snapshot create wrong-key-mirror",
         "snapshot create fails when the repo is signed by a different key",
@@ -610,7 +652,7 @@ subtest "corrupt pool file is repaired in place" => sub {
     close($fh);
     isnt(PVE::Tools::file_get_contents($deb), $good, "the older snapshot now sees the damage");
 
-    pom_ok("config mirror update --id test-mirror --verify true");
+    pom_ok("config mirror update --id test-mirror --verify-mode full");
     advance_time();
     $out = pom_ok("mirror snapshot create test-mirror");
     like($out, qr/Repairing damaged pool file/, "the damage was found and repaired");
@@ -657,7 +699,7 @@ subtest "corrupt pool file is repaired in place" => sub {
     # shows damage. It has to be fetched again then, rather than fail this and every following
     # creation.
     {
-        pom_ok("config mirror update --id test-mirror --verify false");
+        pom_ok("config mirror update --id test-mirror --verify-mode none");
         my $gz = "$index.gz";
         my $gz_ino = (stat($gz))[1];
         my $gz_good = PVE::Tools::file_get_contents($gz);
@@ -675,8 +717,111 @@ subtest "corrupt pool file is repaired in place" => sub {
         like($out, qr/is unusable, fetching it again/, "an unverified damaged index is fetched");
         is((stat($gz_pool))[1], $gz_ino, "into the inode it had");
         is(PVE::Tools::file_get_contents($gz), $gz_good, "repairing it for the older snapshot");
-        pom_ok("config mirror update --id test-mirror --verify true");
+        pom_ok("config mirror update --id test-mirror --verify-mode full");
     }
+
+    # Size mode has to check the indices too, not only the packages listed in them: a truncated
+    # uncompressed index is a complete-looking list of fewer packages, and an empty compressed
+    # one gets linked into the snapshot without ever being read.
+    pom_ok("config mirror update --id test-mirror --verify-mode size");
+    $out = pom_ok("mirror snapshot list test-mirror");
+    @all_snaps = $out =~ /^- (\S+)/mg;
+    $latest = $all_snaps[-1];
+    $index = "$mirror_dir/$latest/dists/testing/main/binary-amd64/Packages";
+    my $gz = "$index.gz";
+    $index_ino = (stat($index))[1];
+    my $gz_ino = (stat($gz))[1];
+    $index_good = PVE::Tools::file_get_contents($index);
+    my $gz_good = PVE::Tools::file_get_contents($gz);
+    my @stanzas = split(/\n\n/, $index_good);
+    cmp_ok(scalar(@stanzas), '>', 1, "the index lists more than one package");
+    ($index_pool) = grep { -f $_ && (stat($_))[1] == $index_ino }
+        glob("$base/.pool/sha256/* $base/.pool/sha512/*");
+    my ($gz_pool) = grep { -f $_ && (stat($_))[1] == $gz_ino }
+        glob("$base/.pool/sha256/* $base/.pool/sha512/*");
+    ok($index_pool && $gz_pool, "found the pool entries backing both index forms");
+    # truncating writes, so the damage lands in the shared inodes rather than in new ones
+    open(my $trunc_fh, '>', $index_pool) or die "open $index_pool: $!\n";
+    print {$trunc_fh} "$stanzas[0]\n\n";
+    close($trunc_fh);
+    open(my $empty_fh, '>', $gz_pool) or die "open $gz_pool: $!\n";
+    close($empty_fh);
+
+    advance_time();
+    $out = pom_ok("mirror snapshot create test-mirror");
+    my @repairs = $out =~ /(Repairing damaged pool file)/g;
+    is(scalar(@repairs), 2, "size mode repaired both index forms");
+    is((stat($index_pool))[1], $index_ino, "the uncompressed index kept its inode");
+    is((stat($gz_pool))[1], $gz_ino, "the compressed index kept its inode");
+    is(PVE::Tools::file_get_contents($index), $index_good,
+        "the older snapshot's uncompressed index is complete again");
+    is(PVE::Tools::file_get_contents($gz), $gz_good,
+        "the older snapshot's compressed index is complete again");
+    my $new = (pom_ok("mirror snapshot list test-mirror") =~ /^- (\S+)/mg)[-1];
+    is(PVE::Tools::file_get_contents("$mirror_dir/$new/dists/testing/main/binary-amd64/Packages"),
+        $index_good, "the new snapshot got the complete index, not the truncated one");
+
+    # Damage that keeps the size passes the size check, and only reading the index shows it. It
+    # has to be fetched again then, rather than fail this and every following creation.
+    my $flipped = PVE::Tools::file_get_contents($gz_pool);
+    my $at = length($flipped) >> 1;
+    substr($flipped, $at, 1) = chr(ord(substr($flipped, $at, 1)) ^ 0xff);
+    open(my $flip_fh, '+<', $gz_pool) or die "open $gz_pool: $!\n";
+    print {$flip_fh} $flipped;
+    close($flip_fh);
+    advance_time();
+    $out = pom_ok("mirror snapshot create test-mirror");
+    like($out, qr/is unusable, fetching it again/, "a damaged index of the right size is fetched");
+    is((stat($gz_pool))[1], $gz_ino, "into the inode it had");
+    is(PVE::Tools::file_get_contents($gz), $gz_good, "repairing it for the older snapshot");
+
+    # Indices that list no packages, like Contents, are linked without being read as long as
+    # both forms pass the check. Once one of them fails it, the stored compressed copy is read
+    # after all, and damage the check did not see has to get it fetched again as well.
+    my $fixture_main = "$testdir/fixture/repo/dists/testing/main";
+    PVE::Tools::file_set_contents(
+        "$fixture_main/Contents-amd64",
+        join('', map { "usr/share/doc/test-$_/README main/test-$_\n" } 1 .. 200),
+    );
+    run_command(['gzip', '-9', '-f', '-k', "$fixture_main/Contents-amd64"], quiet => 1);
+    my $regenerate = sub {
+        run_command(
+            ['perl', "$script_dir/setup-test-repo.pl", "$testdir/fixture", '--regenerate'],
+            quiet => 1,
+        );
+    };
+    $regenerate->();
+    advance_time();
+    pom_ok("mirror snapshot create test-mirror");
+    $new = (pom_ok("mirror snapshot list test-mirror") =~ /^- (\S+)/mg)[-1];
+    my $contents = "$mirror_dir/$new/dists/testing/main/Contents-amd64";
+    my $contents_good = PVE::Tools::file_get_contents($contents);
+    my $contents_gz_good = PVE::Tools::file_get_contents("$contents.gz");
+    my %pool_by_ino = map { (stat($_))[1] => $_ } grep { -f $_ }
+        glob("$base/.pool/sha256/* $base/.pool/sha512/*");
+    my $contents_pool = $pool_by_ino{ (stat($contents))[1] };
+    my $contents_gz_pool = $pool_by_ino{ (stat("$contents.gz"))[1] };
+    ok($contents_pool && $contents_gz_pool, "found the pool entries of both Contents forms");
+    # a truncated uncompressed copy fails the size check, a flipped byte in the compressed one
+    # does not
+    truncate($contents_pool, 10) or die "truncate: $!\n";
+    $flipped = PVE::Tools::file_get_contents($contents_gz_pool);
+    $at = length($flipped) >> 1;
+    substr($flipped, $at, 1) = chr(ord(substr($flipped, $at, 1)) ^ 0xff);
+    open($flip_fh, '+<', $contents_gz_pool) or die "open $contents_gz_pool: $!\n";
+    print {$flip_fh} $flipped;
+    close($flip_fh);
+    advance_time();
+    $out = pom_ok("mirror snapshot create test-mirror");
+    like($out, qr/cached '[^']*Contents-amd64\.gz' is unusable, fetching it again/,
+        "a damaged Contents index is fetched again");
+    is(PVE::Tools::file_get_contents($contents), $contents_good, "which repairs both forms");
+    is(PVE::Tools::file_get_contents("$contents.gz"), $contents_gz_good, "in place");
+
+    # later subtests expect the repository as it was
+    unlink("$fixture_main/Contents-amd64", "$fixture_main/Contents-amd64.gz") == 2
+        or die "unlink Contents: $!\n";
+    $regenerate->();
 };
 
 subtest "inconsistent repository metadata cannot corrupt the pool" => sub {
@@ -684,7 +829,7 @@ subtest "inconsistent repository metadata cannot corrupt the pool" => sub {
     # has. A signed Release or Packages index does not guarantee that on its own: its entries
     # are independent of each other, and a stale or forged one would otherwise get data filed
     # under the digest of other content.
-    pom_ok("config mirror update --id test-mirror --verify true");
+    pom_ok("config mirror update --id test-mirror --verify-mode full");
     $out = pom_ok("mirror snapshot list test-mirror");
     my @all_snaps = $out =~ /^- (\S+)/mg;
     my $latest = $all_snaps[-1];
@@ -755,7 +900,7 @@ subtest "inconsistent repository metadata cannot corrupt the pool" => sub {
     add_package('test-mixed', '6.0-2');
     advance_time();
     pom_ok("mirror snapshot create test-mirror");
-    pom_ok("config mirror update --id test-mirror --verify false");
+    pom_ok("config mirror update --id test-mirror --verify-mode size");
 };
 
 subtest "latest-symlink override on snapshot creation" => sub {
@@ -856,7 +1001,7 @@ subtest "source packages sharing an orig tarball are fetched once" => sub {
         . " --key-path '$key'"
         . " --architectures amd64"
         . " --base-dir '$base'"
-        . " --verify false"
+        . " --verify-mode size"
         . " --sync false");
     advance_time();
     pom_ok("mirror snapshot create src-mirror");
@@ -970,7 +1115,7 @@ subtest "snapshot lifecycle operations serialize per mirror" => sub {
     my $medium_dir = "$testdir/lock-medium";
     mkdir($medium_dir) or die "mkdir $medium_dir: $!\n";
     pom_ok("config media add --id lock-medium --mirrors test-mirror"
-        . " --mountpoint '$medium_dir' --sync false --verify false");
+        . " --mountpoint '$medium_dir' --sync false --verify-mode size");
     pom_fails("medium sync lock-medium", "a medium sync takes the per-mirror lock", $busy);
     pom_ok("config media remove --id lock-medium --remove-data true");
 
@@ -1266,7 +1411,7 @@ subtest "medium sync, status, diff and gc" => sub {
         . " --mirrors test-mirror"
         . " --mountpoint '$medium_dir'"
         . " --sync false"
-        . " --verify false");
+        . " --verify-mode size");
     $out = pom_ok("config media list");
     like($out, qr/test-medium/, "medium listed");
 
@@ -1341,7 +1486,7 @@ subtest "prune decides after taking the lifecycle lock" => sub {
         . " --key-path '$key'"
         . " --architectures amd64"
         . " --base-dir '$obase'"
-        . " --verify false"
+        . " --verify-mode size"
         . " --sync false");
     my $odir = "$obase/order-mirror";
     make_path("$odir/2026-01-01T00:00:00Z", "$odir/2026-01-02T00:00:00Z");

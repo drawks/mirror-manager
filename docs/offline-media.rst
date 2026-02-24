@@ -19,7 +19,7 @@ following command:
    --mirrors proxmox-ve-bookworm-no-subscription \
    --mirrors debian-bookworm \
    --sync true \
-   --verify true \
+   --verify-mode size \
    --mountpoint /path/where/medium/is/mounted
 
 .. _sync_medium:
@@ -36,6 +36,12 @@ To sync the local mirrors to a medium, the following command can be used:
 This command will sync all mirrors linked with this medium to the medium's mount point.
 Additionally, it will sync all offline keys for further processing by
 ``proxmox-offline-mirror-helper`` on the target system.
+
+The medium's ``verify-mode`` controls checks of files already stored on it. ``none`` checks only
+that they exist, ``size`` compares their sizes with the corresponding source files in the mirror,
+and ``full`` verifies their checksums. A file that fails the selected check is copied again. In
+``full`` mode, checksums are also verified during copying. If a source file fails this check,
+synchronization fails rather than copying damaged content into the medium's pool.
 
 While copying a mirror, synchronization holds the same per-mirror lock as snapshot creation. This
 prevents the snapshots from changing during the copy. If another operation holds the lock,

@@ -16,6 +16,8 @@ use proxmox_sys::fs::{CreateOptions, create_path, file_get_contents};
 use proxmox_time::epoch_i64;
 use walkdir::WalkDir;
 
+use crate::types::VerifyMode;
+
 use crate::types::Diff;
 
 #[derive(Debug)]
@@ -230,11 +232,57 @@ impl Pool {
 }
 
 impl PoolLockGuard<'_> {
+    /// Check whether the pool contains a usable file with the expected size.
+    ///
+    /// Returns `Ok(true)` if the file exists and is usable, or `Ok(false)` if it is missing or
+    /// unusable. Nothing is removed: a caller told `false` re-fetches the file and hands the
+    /// verified data to [`Self::add_file`], which repairs the entry in place.
+    ///
+    /// `expected_size` comes from the repository index, so a disagreement is not on its own
+    /// evidence that the stored data is wrong - the index can be. An entry whose size differs
+    /// is therefore checksum-verified, and kept if it verifies.
+    pub(crate) fn contains_with_size(
+        &self,
+        checksums: &CheckSums,
+        expected_size: usize,
+    ) -> Result<bool, Error> {
+        for path in &self.get_checksum_paths(checksums)? {
+            if let Ok(meta) = path.metadata() {
+                if meta.len() == expected_size as u64 {
+                    return Ok(true);
+                }
+                // `expected_size` comes from the repository index, not from the pool, so a size
+                // disagreement does not by itself mean the stored data is bad. Confirm against
+                // the checksum before reporting a miss: a re-fetch capped at the index's wrong
+                // size would fail, so a correct entry must not be thrown away over it.
+                let content_ok = match file_get_contents(path) {
+                    Ok(data) => verify_all_checksums(checksums, &data).is_ok(),
+                    Err(_) => false,
+                };
+                if content_ok {
+                    eprintln!(
+                        "Warning: pool file {path:?} has size {} instead of {expected_size} \
+                         as the index says, but its content verifies, keeping it",
+                        meta.len(),
+                    );
+                    return Ok(true);
+                }
+                eprintln!(
+                    "Warning: pool file {path:?} has size {} instead of {expected_size} and \
+                     fails verification, fetching it again",
+                    meta.len(),
+                );
+                return Ok(false);
+            }
+        }
+        Ok(false)
+    }
+
     /// Check whether the pool contains a file whose content matches `checksums`.
     ///
     /// Returns `Ok(true)` if the file exists and its data verifies, or `Ok(false)` if missing
-    /// or if the content does not match. This only reports, the repair happens in
-    /// [`Self::add_file`] once the caller has fetched correct data.
+    /// or if the content does not match. Like [`Self::contains_with_size`] this only reports,
+    /// the repair happens in [`Self::add_file`] once the caller has fetched correct data.
     pub(crate) fn contains_verified(&self, checksums: &CheckSums) -> Result<bool, Error> {
         for path in &self.get_checksum_paths(checksums)? {
             if !path.exists() {
@@ -338,7 +386,12 @@ impl PoolLockGuard<'_> {
     /// - iterate over source pool links, add missing checksum files and links to target pool
     /// - iterate over target pool links, remove those which are not present in source pool
     /// - if links were removed in phase 3, run GC on target pool
-    pub(crate) fn sync_pool(&self, target: &Pool, verify: bool, sync: bool) -> Result<(), Error> {
+    pub(crate) fn sync_pool(
+        &self,
+        target: &Pool,
+        verify: VerifyMode,
+        sync: bool,
+    ) -> Result<(), Error> {
         let target = target.lock()?;
 
         let (inode_map, total_link_count) = self.get_inode_csum_map()?;
@@ -371,15 +424,17 @@ impl PoolLockGuard<'_> {
 
             match inode_map.get(&meta.st_ino()) {
                 Some(csum) => {
-                    // A target entry failing verification is re-added from the source below,
-                    // which repairs it in place, instead of failing the sync.
-                    let present = if verify {
-                        target.contains_verified(csum)?
-                    } else {
-                        target.contains(csum)
+                    // A target entry failing the size or full check is re-added from the source
+                    // below, which repairs it in place, instead of failing the sync. Size mode
+                    // compares against the source file's size, catching truncated target copies at
+                    // stat cost.
+                    let present = match verify {
+                        VerifyMode::Full => target.contains_verified(csum)?,
+                        VerifyMode::Size => target.contains_with_size(csum, meta.len() as usize)?,
+                        VerifyMode::None => target.contains(csum),
                     };
                     if !present {
-                        let contents = self.get_contents(csum, verify)?;
+                        let contents = self.get_contents(csum, verify.needs_full_verify())?;
                         target.add_file(&contents, csum, sync)?;
 
                         added_count += 1;
@@ -1312,6 +1367,77 @@ mod tests {
         assert!(!pool_file.exists(), "orphaned pool inode must be collected");
         assert_eq!(count, 1, "gc must count the reclaimed file");
         assert_eq!(freed as usize, data.len(), "gc must report the freed bytes");
+    }
+
+    /// A size disagreement alone must not destroy a pool entry: `expected_size` comes from the
+    /// repository index, which can be wrong, and dropping a correct entry would also strip the
+    /// file from every snapshot linking it. Only content that actually fails verification goes.
+    #[test]
+    fn test_contains_with_size_keeps_verifying_entry() {
+        let dir = TestDir::new();
+        let pool = dir.pool();
+        let data = b"sized pool content";
+        let csums = sha256_only(data);
+        pool.lock().unwrap().add_file(data, &csums, false).unwrap();
+
+        let locked = pool.lock().unwrap();
+        assert!(
+            locked.contains_with_size(&csums, data.len()).unwrap(),
+            "correct size matches"
+        );
+        assert!(pool.contains(&csums), "correctly sized entry is kept");
+
+        assert!(
+            locked.contains_with_size(&csums, data.len() + 1).unwrap(),
+            "a wrong expected size is not trusted over the content itself"
+        );
+        assert!(
+            pool.contains(&csums),
+            "an entry that verifies survives a bogus index size"
+        );
+
+        // now corrupt the content: the size disagreement is corroborated and a miss reported
+        let pool_file = pool_file_of(&pool, &csums);
+        std::fs::write(&pool_file, b"corrupted, different length").unwrap();
+        assert!(
+            !locked.contains_with_size(&csums, data.len()).unwrap(),
+            "corrupt content is reported as absent"
+        );
+        assert!(
+            pool_file.exists(),
+            "the entry stays in place, repairing it is `add_file`'s job"
+        );
+    }
+
+    /// The size check is what makes size mode cheap: it must stat, not read. A same-length
+    /// corruption is therefore expected to go unnoticed, which is what full mode is for.
+    #[test]
+    fn test_contains_with_size_does_not_read_content() {
+        let dir = TestDir::new();
+        let pool = dir.pool();
+        let data = b"content size mode must not read back";
+        let csums = sha256_only(data);
+        pool.lock().unwrap().add_file(data, &csums, false).unwrap();
+
+        let pool_file = pool_file_of(&pool, &csums);
+        let mut bytes = std::fs::read(&pool_file).unwrap();
+        bytes[0] ^= 0xff;
+        std::fs::write(&pool_file, &bytes).unwrap();
+        assert!(
+            pool.lock_shared()
+                .unwrap()
+                .contains_with_size(&csums, data.len())
+                .unwrap(),
+            "a matching size is accepted without reading the content"
+        );
+        assert!(
+            !pool
+                .lock_shared()
+                .unwrap()
+                .contains_verified(&csums)
+                .unwrap(),
+            "while full mode notices"
+        );
     }
 
     /// Repairing corrupt content must write through the existing inode. Replacing it would turn

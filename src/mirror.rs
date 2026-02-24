@@ -22,6 +22,7 @@ use crate::snapshot_name::{
     atomic_update_symlink, create_named_symlink, ensure_path_usable_as_symlink,
     fixup_latest_symlink_for_removal, list_snapshot_names, validate_symlink_name,
 };
+use crate::types::VerifyMode;
 use crate::types::{Diff, SNAPSHOT_REGEX, Snapshot};
 use crate::{FetchResult, Progress, convert_repo_line};
 
@@ -208,7 +209,7 @@ struct ParsedMirrorConfig {
     pub architectures: Vec<String>,
     pub pool: Pool,
     pub key: Vec<u8>,
-    pub verify: bool,
+    pub verify_mode: VerifyMode,
     pub sync: bool,
     pub auth: Option<String>,
     pub request_timeout: Option<u64>,
@@ -243,7 +244,7 @@ impl TryInto<ParsedMirrorConfig> for MirrorConfig {
             architectures: self.architectures,
             pool,
             key,
-            verify: self.verify,
+            verify_mode: self.verify_mode,
             sync: self.sync,
             auth: None,
             request_timeout: self.request_timeout,
@@ -518,7 +519,8 @@ fn fetch_index_file(
                     return Ok(FetchResult { data, fetched: 0 });
                 }
                 // Both forms are linked into the snapshot, so the stored uncompressed copy gets
-                // the configured check too. The data verified above repairs it where it fails.
+                // the configured check too: a truncated one would quietly shrink the snapshot to
+                // the packages it still lists. The data verified above repairs it where it fails.
                 if reference.path != uncompressed.path
                     && !pool_has_usable(&locked, config, uncompressed)
                 {
@@ -872,7 +874,8 @@ struct WorkItem {
     checksums: CheckSums,
 }
 
-/// Whether the pool holds a usable copy of `reference`, verified if the mirror asks for it.
+/// Whether the pool holds a usable copy of `reference`, checked as the configured verify mode
+/// demands: existence only, the size the repository index gives, or the full checksum.
 ///
 /// An entry that cannot be read counts as missing, like one that fails its check: the caller
 /// then fetches the file again and `add_file` repairs the entry in place, with it every
@@ -882,18 +885,12 @@ fn pool_has_usable(
     config: &ParsedMirrorConfig,
     reference: &FileReference,
 ) -> bool {
-    if config.verify {
-        locked
-            .contains_verified(&reference.checksums)
-            .unwrap_or(false)
-    } else {
-        locked.contains(&reference.checksums)
-    }
+    pool_has_usable_checksums(locked, config, &reference.checksums, reference.size)
 }
 
-/// The pool's copy of `reference` if it is usable, for callers that need the content rather
-/// than a link. With verification enabled, the read that checks the data is the one that
-/// returns it.
+/// The pool's copy of `reference` if it is usable as the configured verify mode demands, for
+/// callers that need the content rather than a link. In full mode the read that checks the data
+/// is the one that returns it, so a cached index is not read and checksummed twice.
 ///
 /// `None` for a missing entry, and for one that cannot be read or fails its check, like
 /// [`pool_has_usable`].
@@ -903,10 +900,16 @@ fn pool_cached_contents(
     reference: &FileReference,
 ) -> Option<Vec<u8>> {
     let checksums = &reference.checksums;
-    if !locked.contains(checksums) {
+    let verify = config.verify_mode == VerifyMode::Full;
+    let present = if verify {
+        locked.contains(checksums)
+    } else {
+        pool_has_usable(locked, config, reference)
+    };
+    if !present {
         return None;
     }
-    match locked.get_contents(checksums, config.verify) {
+    match locked.get_contents(checksums, verify) {
         Ok(data) => Some(data),
         Err(err) => {
             eprintln!(
@@ -944,26 +947,43 @@ fn cached_index_data(
     )
 }
 
-/// Link `checksums` from the pool to `full_path` if the pool has content for it, verified if
-/// the mirror asks for verification.
+/// [`pool_has_usable`] for callers holding the checksums and expected size separately.
+fn pool_has_usable_checksums(
+    locked: &PoolLockGuard<'_>,
+    config: &ParsedMirrorConfig,
+    checksums: &CheckSums,
+    expected_size: usize,
+) -> bool {
+    let checked = match config.verify_mode {
+        VerifyMode::Full => locked.contains_verified(checksums),
+        VerifyMode::Size => locked.contains_with_size(checksums, expected_size),
+        VerifyMode::None => Ok(locked.contains(checksums)),
+    };
+    match checked {
+        Ok(usable) => usable,
+        Err(err) => {
+            eprintln!("Warning: cached file is unusable, fetching it again - {err}");
+            false
+        }
+    }
+}
+
+/// Link `checksums` from the pool to `full_path` if the pool has content for it, checked
+/// according to the configured verify mode.
 ///
-/// A cached entry failing verification is reported as a miss, so the caller re-downloads it and
-/// `add_file` repairs the pool entry in place. Takes its own short-lived shared lock, so callers
-/// iterating a large, mostly-cached batch do not keep an exclusive lock waiting until its
-/// timeout expires, for example one taken by a garbage collection - with verification enabled
-/// such a batch can take minutes.
+/// A cached entry failing the size or full check is reported as a miss, so the caller
+/// re-downloads it and `add_file` repairs the pool entry in place. Takes its own short-lived
+/// shared lock, so callers iterating a large, mostly-cached batch do not keep an exclusive
+/// lock waiting until its timeout expires, for example one taken by a garbage collection -
+/// with full verification such a batch can take minutes.
 fn link_if_cached(
     config: &ParsedMirrorConfig,
     checksums: &CheckSums,
+    expected_size: usize,
     full_path: &Path,
 ) -> Result<bool, Error> {
     let locked = config.pool.lock_shared()?;
-    let cached = if config.verify {
-        locked.contains_verified(checksums)?
-    } else {
-        locked.contains(checksums)
-    };
-    if !cached {
+    if !pool_has_usable_checksums(&locked, config, checksums, expected_size) {
         return Ok(false);
     }
     match locked.link_file(checksums, full_path) {
@@ -990,7 +1010,7 @@ fn fetch_binary_work_concurrent(
     // Phase 1: link cached packages, collect the uncached ones (as indices into `work`)
     let mut to_download: Vec<usize> = Vec::new();
     for (i, item) in work.iter().enumerate() {
-        match link_if_cached(config, &item.checksums, &item.full_path) {
+        match link_if_cached(config, &item.checksums, item.size, &item.full_path) {
             Ok(true) => {
                 fetch_progress.update(&FetchResult {
                     data: vec![],
@@ -1222,7 +1242,7 @@ fn fetch_source_packages(
             // Phase 1: link cached files, collect uncached for fetching
             let mut to_fetch: Vec<&WorkItem> = Vec::new();
             for item in &work_items {
-                match link_if_cached(config, &item.checksums, &item.full_path) {
+                match link_if_cached(config, &item.checksums, item.size, &item.full_path) {
                     Ok(true) => {
                         fetch_progress.update(&FetchResult {
                             data: vec![],
@@ -1258,28 +1278,32 @@ fn fetch_source_packages(
                     // orig tarball once per version it carries, so a later item is often the
                     // very file an earlier download just added. This also picks up files that
                     // another mirror sharing the pool added since the first pass.
-                    let item_result = link_if_cached(config, &item.checksums, &item.full_path)
-                        .and_then(|cached| {
-                            if cached {
-                                return Ok(FetchResult {
-                                    data: vec![],
-                                    fetched: 0,
-                                });
-                            }
-                            let result = fetch_repo_file(
-                                config,
-                                &item.url,
-                                item.size,
-                                Some(&item.checksums),
-                            )
-                            .map_err(|err| {
-                                format_err!("failed to fetch source file '{}' - {err}", item.url)
-                            })?;
-                            let locked = config.pool.lock_shared()?;
-                            locked.add_file(result.data_ref(), &item.checksums, config.sync)?;
-                            locked.link_file(&item.checksums, &item.full_path)?;
-                            Ok(result)
-                        });
+                    let item_result =
+                        link_if_cached(config, &item.checksums, item.size, &item.full_path)
+                            .and_then(|cached| {
+                                if cached {
+                                    return Ok(FetchResult {
+                                        data: vec![],
+                                        fetched: 0,
+                                    });
+                                }
+                                let result = fetch_repo_file(
+                                    config,
+                                    &item.url,
+                                    item.size,
+                                    Some(&item.checksums),
+                                )
+                                .map_err(|err| {
+                                    format_err!(
+                                        "failed to fetch source file '{}' - {err}",
+                                        item.url
+                                    )
+                                })?;
+                                let locked = config.pool.lock_shared()?;
+                                locked.add_file(result.data_ref(), &item.checksums, config.sync)?;
+                                locked.link_file(&item.checksums, &item.full_path)?;
+                                Ok(result)
+                            });
                     match item_result {
                         Ok(result) => fetch_progress.update(&result),
                         Err(err) if config.ignore_errors => {

@@ -86,7 +86,7 @@ async fn list_mirror(param: Value) -> Result<Value, Error> {
         .column(ColumnConfig::new("id").header("ID"))
         .column(ColumnConfig::new("repository"))
         .column(ColumnConfig::new("base-dir"))
-        .column(ColumnConfig::new("verify"))
+        .column(ColumnConfig::new("verify-mode"))
         .column(ColumnConfig::new("sync"));
 
     format_and_print_result_full(
@@ -308,8 +308,8 @@ pub fn update_mirror(
     if let Some(sync) = update.sync {
         data.sync = sync
     }
-    if let Some(verify) = update.verify {
-        data.verify = verify
+    if let Some(verify_mode) = update.verify_mode {
+        data.verify_mode = verify_mode
     }
     if let Some(ignore_errors) = update.ignore_errors {
         data.ignore_errors = ignore_errors
@@ -507,7 +507,7 @@ async fn list_media(param: Value) -> Result<Value, Error> {
         .column(ColumnConfig::new("id").header("ID"))
         .column(ColumnConfig::new("mountpoint"))
         .column(ColumnConfig::new("mirrors"))
-        .column(ColumnConfig::new("verify"))
+        .column(ColumnConfig::new("verify-mode"))
         .column(ColumnConfig::new("sync"));
 
     format_and_print_result_full(
@@ -663,8 +663,8 @@ pub fn update_medium(update: MediaConfigUpdater, id: String) -> Result<(), Error
     if let Some(sync) = update.sync {
         data.sync = sync
     }
-    if let Some(verify) = update.verify {
-        data.verify = verify
+    if let Some(verify_mode) = update.verify_mode {
+        data.verify_mode = verify_mode
     }
 
     config.set_data(&id, "medium", &data)?;
