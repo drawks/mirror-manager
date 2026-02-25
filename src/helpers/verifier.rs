@@ -1,6 +1,7 @@
 use std::io;
 
 use anyhow::{Error, bail};
+use proxmox_human_byte::HumanByte;
 use sequoia_openpgp::cert::CertParser;
 use sequoia_openpgp::parse::stream::{
     DetachedVerifierBuilder, MessageLayer, MessageStructure, VerificationError, VerificationHelper,
@@ -126,7 +127,7 @@ pub(crate) fn verify_signature(
         let mut verified = Vec::new();
         let mut verifier = VerifierBuilder::from_bytes(msg)?.with_policy(&policy, None, helper)?;
         let bytes = io::copy(&mut verifier, &mut verified)?;
-        println!("{bytes} bytes verified");
+        println!("{} verified", HumanByte::from(bytes));
         if !verifier.message_processed() {
             bail!("Failed to verify message!");
         }

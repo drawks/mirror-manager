@@ -12,6 +12,7 @@ use anyhow::{Error, bail, format_err};
 use nix::unistd;
 
 use proxmox_apt::deb822::CheckSums;
+use proxmox_human_byte::HumanByte;
 use proxmox_sys::fs::{CreateOptions, create_path, file_get_contents};
 use proxmox_time::epoch_i64;
 use walkdir::WalkDir;
@@ -453,12 +454,14 @@ impl PoolLockGuard<'_> {
             if checked_link_count % progress_modulo == 0 || last_progress + 30 < epoch_i64() {
                 last_progress = epoch_i64();
                 println!(
-                    "Progress: checked {checked_link_count} links; added {added_count} files ({added_size}b) / {link_count} links to target pool"
+                    "Progress: checked {checked_link_count} links; added {added_count} files ({}) / {link_count} links to target pool",
+                    HumanByte::from(added_size),
                 );
             }
         }
         println!(
-            "Stats: checked {checked_link_count} links; added {added_count} files ({added_size}b) / {link_count} links to target pool"
+            "Stats: checked {checked_link_count} links; added {added_count} files ({}) / {link_count} links to target pool",
+            HumanByte::from(added_size),
         );
 
         println!("Looking for vanished files..");
@@ -505,13 +508,17 @@ impl PoolLockGuard<'_> {
             }
             println!("Running GC now.");
             let (count, size) = target.gc()?;
-            println!("GC removed {count} files, freeing {size}b");
+            println!(
+                "GC removed {count} files, freeing {}",
+                HumanByte::from(size)
+            );
         } else {
             println!("None found.")
         }
 
         println!(
-            "Syncing done: added {added_count} files ({added_size}b) / {link_count} links to target pool"
+            "Syncing done: added {added_count} files ({}) / {link_count} links to target pool",
+            HumanByte::from(added_size),
         );
 
         Ok(())

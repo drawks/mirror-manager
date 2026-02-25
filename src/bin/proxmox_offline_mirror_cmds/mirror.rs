@@ -12,6 +12,7 @@ use proxmox_schema::api;
 use proxmox_section_config::SectionConfigData;
 use proxmox_subscription::SubscriptionStatus;
 
+use proxmox_human_byte::HumanByte;
 use proxmox_offline_mirror::config::{MirrorConfig, SubscriptionKey};
 use proxmox_offline_mirror::mirror;
 use proxmox_offline_mirror::mirror::MirrorAccess;
@@ -411,8 +412,9 @@ async fn garbage_collect(id: Option<String>, _param: Value) -> Result<(), Error>
                 match mirror::gc(&mirror_config) {
                     Ok((count, size)) => {
                         println!(
-                            "{}: removed {count} files totalling {size}b",
-                            mirror_config.id
+                            "{}: removed {count} files totalling {}",
+                            mirror_config.id,
+                            HumanByte::from(size),
                         );
                         total_count += count;
                         total_size += size;
@@ -436,7 +438,11 @@ async fn garbage_collect(id: Option<String>, _param: Value) -> Result<(), Error>
         (total_count, total_size)
     };
 
-    println!("Removed {} files totalling {}b", count, size);
+    println!(
+        "Removed {} files totalling {}",
+        count,
+        HumanByte::from(size)
+    );
 
     // Report first, fail afterwards: a scheduled run has to notice a pool it could not collect.
     if error_count > 0 {
@@ -706,7 +712,7 @@ async fn prune_all_snapshots(
             );
             match mirror::gc(mirror_config) {
                 Ok((count, bytes)) => {
-                    println!("Removed {count} files totalling {bytes}b");
+                    println!("Removed {count} files totalling {}", HumanByte::from(bytes));
                 }
                 Err(err) => {
                     error_count += 1;

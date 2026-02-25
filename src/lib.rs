@@ -16,6 +16,7 @@ use anyhow::{Error, format_err};
 
 use proxmox_apt::repositories::{APTRepositoryFileImpl, APTRepositoryImpl};
 use proxmox_apt_api_types::{APTRepository, APTRepositoryFile, APTRepositoryFileType};
+use proxmox_human_byte::HumanByte;
 
 use crate::medium::MirrorInfo;
 use crate::types::Snapshot;
@@ -114,8 +115,11 @@ impl Display for Progress {
         };
 
         f.write_fmt(format_args!(
-            "{} new files ({}b), re-used {} existing files ({:.2}% re-used)..",
-            self.new, self.new_bytes, self.reused, percent
+            "{} new files ({}), re-used {} existing files ({:.2}% re-used)..",
+            self.new,
+            HumanByte::from(self.new_bytes),
+            self.reused,
+            percent
         ))
     }
 }

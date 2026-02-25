@@ -5,6 +5,8 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{Error, bail};
 
+use proxmox_human_byte::HumanByte;
+
 use crate::mirror::{MirrorAccess, gc, list_snapshots, remove_snapshot};
 use crate::snapshot_name::{latest_symlink_snapshot, list_snapshot_names};
 use crate::types::{PruneOptions, Snapshot};
@@ -282,7 +284,7 @@ pub fn prune_snapshots(
     if run_gc && !mirror.is_dry_run() {
         println!("\nRunning garbage collection..");
         let (count, bytes) = gc(config)?;
-        println!("Removed {count} files totalling {bytes}b");
+        println!("Removed {count} files totalling {}", HumanByte::from(bytes));
     }
 
     Ok(remove_count)

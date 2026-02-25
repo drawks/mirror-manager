@@ -8,6 +8,7 @@ use nix::libc;
 use openssl::sha::sha256;
 use serde::{Deserialize, Serialize};
 
+use proxmox_human_byte::HumanByte;
 use proxmox_subscription::SubscriptionInfo;
 use proxmox_sys::fs::{CreateOptions, file_get_contents, replace_file};
 use proxmox_time::{epoch_i64, epoch_to_rfc3339_utc};
@@ -227,7 +228,7 @@ pub fn gc(medium: &crate::config::MediaConfig) -> Result<(), Error> {
             let pool = Pool::open(&mirror_base, &mirror_pool)?;
             let locked = pool.lock()?;
             let (count, bytes) = locked.gc()?;
-            println!("removed {count} files ({bytes}b)");
+            println!("removed {count} files ({})", HumanByte::from(bytes));
             total_count += count;
             total_bytes += bytes;
         } else {
@@ -235,7 +236,10 @@ pub fn gc(medium: &crate::config::MediaConfig) -> Result<(), Error> {
         };
     }
 
-    println!("GC removed {total_count} files ({total_bytes}b)");
+    println!(
+        "GC removed {total_count} files ({})",
+        HumanByte::from(total_bytes)
+    );
 
     Ok(())
 }

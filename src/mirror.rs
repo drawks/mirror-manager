@@ -12,6 +12,7 @@ use globset::{Glob, GlobSet, GlobSetBuilder};
 use nix::libc;
 
 use proxmox_http::{HttpClient, ProxyConfig};
+use proxmox_human_byte::HumanByte;
 use proxmox_schema::{ApiType, Schema};
 use proxmox_sys::fs::{create_path, file_get_contents};
 
@@ -856,7 +857,10 @@ fn fetch_binary_packages(
         if skip_count > 0 {
             progress.skip_count += skip_count;
             progress.skip_bytes += skip_bytes;
-            println!("Skipped downloading {skip_count} packages totalling {skip_bytes}b");
+            println!(
+                "Skipped downloading {skip_count} packages totalling {}",
+                HumanByte::from(skip_bytes)
+            );
         }
     }
 
@@ -1333,7 +1337,10 @@ fn fetch_source_packages(
         if skip_count > 0 {
             progress.skip_count += skip_count;
             progress.skip_bytes += skip_bytes;
-            println!("Skipped downloading {skip_count} packages totalling {skip_bytes}b");
+            println!(
+                "Skipped downloading {skip_count} packages totalling {}",
+                HumanByte::from(skip_bytes)
+            );
         }
     }
 
@@ -1567,13 +1574,16 @@ pub fn create_snapshot(
         total_count += component_count;
 
         println!("Component references count: {component_count}");
-        println!("Component indices size: {component_indices_size}");
+        println!(
+            "Component indices size: {}",
+            HumanByte::from(component_indices_size)
+        );
         if references.is_empty() {
             println!("\tNo references found..");
         }
     }
     println!("Total indices count: {total_count}");
-    println!("Total indices size: {indices_size}");
+    println!("Total indices size: {}", HumanByte::from(indices_size));
 
     if !others.is_empty() {
         println!("Skipped {} references", others.len());
@@ -1648,7 +1658,11 @@ pub fn create_snapshot(
                     FileReferenceType::Packages(_, _) => {
                         let packages: PackagesFile = data[..].try_into()?;
                         let size: usize = packages.files.iter().map(|p| p.size).sum();
-                        println!("\t{} packages totalling {size}", packages.files.len());
+                        println!(
+                            "\t{} packages totalling {}",
+                            packages.files.len(),
+                            HumanByte::from(size)
+                        );
                         component_deb_size += size;
 
                         packages_indices.entry(basename).or_insert(packages);
@@ -1661,8 +1675,9 @@ pub fn create_snapshot(
                             .map(|s| s.size())
                             .sum();
                         println!(
-                            "\t{} source packages totalling {size}",
-                            source_packages.source_packages.len()
+                            "\t{} source packages totalling {}",
+                            source_packages.source_packages.len(),
+                            HumanByte::from(size),
                         );
                         component_dsc_size += size;
                         source_packages_indices
@@ -1677,15 +1692,21 @@ pub fn create_snapshot(
             println!("Progress: {fetch_progress}");
         }
 
-        println!("Total deb size for component: {component_deb_size}");
+        println!(
+            "Total deb size for component: {}",
+            HumanByte::from(component_deb_size)
+        );
         packages_size += component_deb_size;
 
-        println!("Total dsc size for component: {component_dsc_size}");
+        println!(
+            "Total dsc size for component: {}",
+            HumanByte::from(component_dsc_size)
+        );
         packages_size += component_dsc_size;
 
         progress.total += fetch_progress;
     }
-    println!("Total deb size: {packages_size}");
+    println!("Total deb size: {}", HumanByte::from(packages_size));
     if !failed_references.is_empty() {
         eprintln!("Failed to download non-package-index references:");
         for reference in failed_references {
@@ -1728,8 +1749,9 @@ pub fn create_snapshot(
     }
     if total_count > 0 {
         println!(
-            "Skipped downloading {} packages totalling {}b",
-            progress.skip_count, progress.skip_bytes,
+            "Skipped downloading {} packages totalling {}",
+            progress.skip_count,
+            HumanByte::from(progress.skip_bytes),
         );
     }
 

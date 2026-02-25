@@ -9,6 +9,7 @@ use proxmox_section_config::SectionConfigData;
 use proxmox_subscription::{ProductType, SubscriptionInfo};
 use proxmox_time::epoch_to_rfc3339_utc;
 
+use proxmox_human_byte::HumanByte;
 use proxmox_offline_mirror::config::{MediaConfig, MirrorConfig, SubscriptionKey};
 use proxmox_offline_mirror::generate_repo_file_line;
 use proxmox_offline_mirror::medium::{self};
@@ -251,7 +252,7 @@ async fn diff(id: String, verbose: bool, _param: Value) -> Result<Value, Error> 
                 }
                 total_size += size;
             }
-            println!("\tTotal size: +{total_size}b");
+            println!("\tTotal size: +{}", HumanByte::from(total_size));
 
             total_size = 0;
             println!(
@@ -264,7 +265,7 @@ async fn diff(id: String, verbose: bool, _param: Value) -> Result<Value, Error> 
                 }
                 total_size += size;
             }
-            println!("\tTotal size: -{total_size}b");
+            println!("\tTotal size: -{}", HumanByte::from(total_size));
 
             total_size = 0;
             println!(
@@ -277,7 +278,10 @@ async fn diff(id: String, verbose: bool, _param: Value) -> Result<Value, Error> 
                 }
                 total_size += size;
             }
-            println!("\tSum of size differences: +-{total_size}b");
+            println!(
+                "\tSum of size differences: +-{}",
+                HumanByte::from(total_size)
+            );
         } else {
             // TODO
             println!("\tNot yet synced or no longer available on source side.");
