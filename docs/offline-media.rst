@@ -83,6 +83,8 @@ one or more of either the one of a Debian or Proxmox project, for example ``pve-
 Now you should be able to upgrade like normally, and don't forget to disable the repository entry
 again until next time, once your done.
 
+.. _example-local-http-server:
+
 Example: Local HTTP Server
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -110,7 +112,7 @@ offline-key`` directly or follow the respective step when doing the guided setup
 ``proxmox-offline-mirror-helper setup`` command.
 
 The ``offline-key`` command supports both local mountpoints and HTTP URLs. When using an HTTP
-server (as described in the `Local HTTP Server`_ section), you can activate subscription keys
+server (as described in the :ref:`example-local-http-server` section), you can activate subscription keys
 directly from the HTTP URL without needing to mount the medium locally:
 
 .. code-block:: console
