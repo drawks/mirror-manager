@@ -104,7 +104,7 @@ See `Manual Setup`_ above for examples abut what ``<codename>`` or ``<suite>`` c
 Now you should be able to upgrade like normally, and don't forget to disable the repository entry
 again until next time, once your done.
 
-Activating an Subscription Key
+Activating a Subscription Key
 ------------------------------
 
 To activate or update a subscription key offline, either use ``proxmox-offline-mirror-helper
