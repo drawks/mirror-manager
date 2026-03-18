@@ -1854,6 +1854,13 @@ pub fn gc(config: &MirrorConfig) -> Result<(usize, u64), Error> {
     pool.lock()?.gc()
 }
 
+/// Verify pool files according to the given mode.
+///
+/// Returns `(verified_count, error_count, total_bytes)`.
+pub fn verify(config: &MirrorConfig, mode: VerifyMode) -> Result<(usize, usize, u64), Error> {
+    pool(config)?.verify(mode)
+}
+
 /// Print differences between two snapshots
 pub fn diff_snapshots(
     config: &MirrorConfig,

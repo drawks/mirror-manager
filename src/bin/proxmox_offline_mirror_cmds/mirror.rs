@@ -8,7 +8,7 @@ use proxmox_router::cli::{
     CliCommand, CliCommandMap, CommandLineInterface, OUTPUT_FORMAT, format_and_print_result,
     get_output_format,
 };
-use proxmox_schema::api;
+use proxmox_schema::{ApiStringFormat, EnumEntry, Schema, StringSchema, api};
 use proxmox_section_config::SectionConfigData;
 use proxmox_subscription::SubscriptionStatus;
 
@@ -20,7 +20,7 @@ use proxmox_offline_mirror::prune;
 use proxmox_offline_mirror::snapshot_name;
 use proxmox_offline_mirror::types::{
     LatestSymlinkEntry, MIRROR_ID_SCHEMA, MirrorSnapshotList, PruneOptions, SNAPSHOT_NAME_SCHEMA,
-    Snapshot, SnapshotListSummary, SnapshotNameEntry,
+    Snapshot, SnapshotListSummary, SnapshotNameEntry, VerifyMode,
 };
 
 use super::get_config_path;
@@ -732,6 +732,105 @@ async fn prune_all_snapshots(
     Ok(())
 }
 
+const VERIFY_POOL_MODE_SCHEMA: Schema = StringSchema::new(
+    "Use 'full' for checksum verification or 'size' to detect unexpectedly empty files.",
+)
+.format(&ApiStringFormat::Enum(&[
+    EnumEntry::new("full", "Read every pool file and verify its checksum."),
+    EnumEntry::new("size", "Check for unexpectedly empty pool files."),
+]))
+.default("full")
+.schema();
+
+#[api(
+    input: {
+        properties: {
+            id: {
+                schema: MIRROR_ID_SCHEMA,
+                optional: true,
+            },
+            mode: {
+                schema: VERIFY_POOL_MODE_SCHEMA,
+                optional: true,
+            },
+        }
+    },
+ )]
+/// Check pool integrity without repairing files.
+async fn verify_pool(id: Option<String>, mode: Option<String>, _param: Value) -> Result<(), Error> {
+    // the schema restricts the input to the enumerated mode names, this cannot fail
+    let mode = mode.as_deref().unwrap_or("full").parse::<VerifyMode>()?;
+
+    let config = get_config_path();
+
+    let (config, _digest) = proxmox_offline_mirror::config::config(&config)?;
+
+    let mirrors: Vec<MirrorConfig> = if let Some(id) = id {
+        vec![config.lookup("mirror", &id)?]
+    } else {
+        config.convert_to_typed_array("mirror")?
+    };
+
+    let mut verified_dirs = HashSet::new();
+    let mut total_verified = 0usize;
+    let mut total_errors = 0usize;
+    let mut pool_errors = 0usize;
+    let mut total_bytes = 0u64;
+
+    for mirror_config in &mirrors {
+        if !verified_dirs.insert(pool_dedup_key(&mirror_config.base_dir)) {
+            println!(
+                "{}: pool in '{}' already verified",
+                mirror_config.id, mirror_config.base_dir
+            );
+            continue;
+        }
+
+        println!(
+            "Verifying pool at '{}' (via mirror '{}')..",
+            mirror_config.base_dir, mirror_config.id,
+        );
+        match mirror::verify(mirror_config, mode) {
+            Ok((verified, errors, bytes)) => {
+                total_verified += verified;
+                total_errors += errors;
+                total_bytes += bytes;
+                println!(
+                    "  {verified} verified, {errors} failed ({})",
+                    HumanByte::from(bytes),
+                );
+            }
+            Err(err) => {
+                eprintln!(
+                    "  failed to verify pool at '{}' - {err}",
+                    mirror_config.base_dir,
+                );
+                pool_errors += 1;
+            }
+        }
+        println!();
+    }
+
+    println!(
+        "Total: {total_verified} verified, {total_errors} failed ({})",
+        HumanByte::from(total_bytes),
+    );
+    if pool_errors > 0 {
+        println!("{pool_errors} pool(s) could not be verified");
+    }
+
+    match (total_errors, pool_errors) {
+        (0, 0) => {}
+        (files, 0) => bail!("{files} file(s) failed verification"),
+        (0, pools) => bail!("{pools} pool(s) could not be verified"),
+        (files, pools) => {
+            bail!("{files} file(s) failed verification, {pools} pool(s) could not be verified")
+        }
+    }
+
+    Ok(())
+}
+
 pub fn mirror_commands() -> CommandLineInterface {
     let snapshot_cmds = CliCommandMap::new()
         .insert(
@@ -777,6 +876,10 @@ pub fn mirror_commands() -> CommandLineInterface {
         .insert(
             "gc",
             CliCommand::new(&API_METHOD_GARBAGE_COLLECT).arg_param(&["id"]),
+        )
+        .insert(
+            "verify",
+            CliCommand::new(&API_METHOD_VERIFY_POOL).arg_param(&["id"]),
         );
 
     cmd_def.into()

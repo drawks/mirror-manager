@@ -230,6 +230,86 @@ impl Pool {
             bail!("Relative path not inside pool's link directory.");
         }
     }
+
+    /// Verify pool checksum files.
+    ///
+    /// In `Full` mode, every file is read and its checksum verified against the filename. In
+    /// `Size` mode, only existence is checked, and that a file is not empty unless empty data is
+    /// what its checksum describes, a quick sanity check without reading file contents.
+    ///
+    /// The shared lock is (re)acquired per file: verifying a large pool takes far longer than
+    /// the lock acquisition timeout, and holding one lock across the whole run would starve
+    /// exclusive lockers like GC or a snapshot removal.
+    /// Entries removed by such a concurrent operation after the initial scan are skipped, not
+    /// counted as errors.
+    ///
+    /// Returns `(verified_count, error_count, total_bytes)`.
+    pub(crate) fn verify(&self, mode: VerifyMode) -> Result<(usize, usize, u64), Error> {
+        let (inode_map, _) = self.lock_shared()?.get_inode_csum_map()?;
+        let total = inode_map.len();
+        let label = if mode.needs_full_verify() {
+            "checksum-verifying"
+        } else {
+            "checking"
+        };
+        println!("{label} {total} pool files..");
+
+        let mut verified = 0usize;
+        let mut errors = 0usize;
+        let mut total_bytes = 0u64;
+        let progress_modulo = max(total / 20, 1);
+
+        for checksums in inode_map.values() {
+            let _locked = self.lock_shared()?;
+            let paths = self.get_checksum_paths(checksums)?;
+            let Some(path) = paths.iter().find(|p| p.exists()) else {
+                println!("skipping {paths:?} - removed by a concurrent operation");
+                continue;
+            };
+
+            if mode.needs_full_verify() {
+                match std::fs::read(path) {
+                    Ok(data) => {
+                        total_bytes += data.len() as u64;
+                        if let Err(err) = verify_all_checksums(checksums, &data) {
+                            eprintln!("FAILED: {path:?} - {err}");
+                            errors += 1;
+                        } else {
+                            verified += 1;
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("FAILED: {path:?} - read error: {err}");
+                        errors += 1;
+                    }
+                }
+            } else {
+                match path.metadata() {
+                    Ok(meta) => {
+                        total_bytes += meta.len();
+                        // an empty index is legitimate, its checksum says whether empty is right
+                        if meta.len() == 0 && checksums.verify(&[]).is_err() {
+                            eprintln!("FAILED: {path:?} - zero-length file");
+                            errors += 1;
+                        } else {
+                            verified += 1;
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => {
+                        eprintln!("FAILED: {path:?} - stat error: {err}");
+                        errors += 1;
+                    }
+                }
+            }
+
+            if (verified + errors).is_multiple_of(progress_modulo) {
+                println!("Progress: {}/{total} files checked..", verified + errors);
+            }
+        }
+
+        Ok((verified, errors, total_bytes))
+    }
 }
 
 impl PoolLockGuard<'_> {
@@ -1761,5 +1841,68 @@ mod tests {
                 .is_err()
         );
         assert!(!dir.path.join("escaped").exists(), "nothing was created");
+    }
+
+    /// `verify` must actually detect damage: full mode catches a same-length byte flip that size
+    /// mode cannot, and size mode catches a zero-length truncation.
+    #[test]
+    fn test_verify_detects_corruption() {
+        let dir = TestDir::new();
+        let pool = dir.pool();
+        let data = b"verifiable pool content blob";
+        let csums = sha256_only(data);
+        pool.lock().unwrap().add_file(data, &csums, false).unwrap();
+
+        let (verified, errors, _) = pool
+            .lock_shared()
+            .unwrap()
+            .verify(VerifyMode::Full)
+            .unwrap();
+        assert_eq!((verified, errors), (1, 0), "clean pool verifies");
+
+        let pool_file = pool_file_of(&pool, &csums);
+
+        // same-length corruption: size mode is blind to it, full mode catches it
+        let mut bytes = std::fs::read(&pool_file).unwrap();
+        bytes[0] ^= 0xff;
+        std::fs::write(&pool_file, &bytes).unwrap();
+        let (_, size_errors, _) = pool
+            .lock_shared()
+            .unwrap()
+            .verify(VerifyMode::Size)
+            .unwrap();
+        assert_eq!(
+            size_errors, 0,
+            "size mode cannot see same-length corruption"
+        );
+        let (_, full_errors, _) = pool
+            .lock_shared()
+            .unwrap()
+            .verify(VerifyMode::Full)
+            .unwrap();
+        assert_eq!(full_errors, 1, "full mode catches same-length corruption");
+
+        // zero-length truncation: size mode catches this one
+        std::fs::write(&pool_file, b"").unwrap();
+        let (_, zero_errors, _) = pool
+            .lock_shared()
+            .unwrap()
+            .verify(VerifyMode::Size)
+            .unwrap();
+        assert_eq!(zero_errors, 1, "size mode catches a zero-length file");
+
+        // unless empty is what the checksum describes, like for an empty package index
+        let empty = sha256_only(b"");
+        pool.lock().unwrap().add_file(b"", &empty, false).unwrap();
+        let (verified, errors, _) = pool
+            .lock_shared()
+            .unwrap()
+            .verify(VerifyMode::Size)
+            .unwrap();
+        assert_eq!(
+            (verified, errors),
+            (1, 1),
+            "a legitimately empty file verifies, the truncated one still fails"
+        );
     }
 }

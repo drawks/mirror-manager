@@ -463,6 +463,57 @@ subtest "snapshot removal" => sub {
     is($last_target, $snap3, "latest symlink untouched when removing a non-latest snapshot");
 };
 
+subtest "verify pool" => sub {
+    # Count distinct pool inodes (a file linked under both sha256/ and sha512/ is one inode), so
+    # the assertion pins the real verified count - a verifier regressed to a no-op would print
+    # "0 verified" and fail this, unlike a bare \d+ match.
+    my %inodes;
+    for my $f (
+        grep { -f $_ && $_ !~ m{/\.[^/]*$} }
+        glob("$base/.pool/sha256/* $base/.pool/sha512/*")
+    ) {
+        $inodes{ (stat($f))[1] } = 1;
+    }
+    my $n = scalar keys %inodes;
+    ok($n > 0, "pool has checksum files to verify");
+
+    $out = pom_ok("mirror verify test-mirror");
+    like(
+        $out,
+        qr/Total: $n verified, 0 failed/,
+        "full verify checks every pool inode, none failed",
+    );
+    like($out, qr/^checksum-verifying $n pool files/m, "default mode reads and verifies");
+
+    $out = pom_ok("mirror verify test-mirror --mode size");
+    like(
+        $out,
+        qr/Total: $n verified, 0 failed/,
+        "size verify checks every pool inode, none failed",
+    );
+    like($out, qr/^checking $n pool files/m, "size mode skips the checksum read");
+
+    pom_fails(
+        "mirror verify test-mirror --mode none", "verify rejects 'none' mode", qr/'mode'/,
+    );
+
+    # A same-length byte flip: full mode has to find it and fail the command, size mode cannot.
+    my ($victim) = grep { -f $_ && $_ !~ m{/\.[^/]*$} } glob("$base/.pool/sha256/*");
+    open(my $fh, '+<', $victim) or die "open $victim: $!\n";
+    sysread($fh, my $byte, 1) or die "read: $!\n";
+    sysseek($fh, 0, 0);
+    syswrite($fh, chr(ord($byte) ^ 0xff)) or die "write: $!\n";
+    $out = pom_fails(
+        "mirror verify test-mirror", "full verify fails on a damaged file",
+        qr/1 file\(s\) failed verification/,
+    );
+    like($out, qr/Total: \d+ verified, 1 failed/, "and counts it");
+    pom_ok("mirror verify test-mirror --mode size");
+    sysseek($fh, 0, 0);
+    syswrite($fh, $byte) or die "write: $!\n";
+    close($fh);
+};
+
 subtest "gc reclaims stale publish tempfile" => sub {
     # Simulate a crash inside publish_pool_file_exclusive between the link(2) and the temp
     # unlink: a `.tmp.` hardlink left next to a real pool inode. It inflates the inode's link

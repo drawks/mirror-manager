@@ -343,6 +343,36 @@ Space Management
 Removing snapshots, with ``mirror snapshot remove`` or by pruning without ``--gc``, does not free
 disk space by itself. Run ``mirror gc`` to delete the pool files that no snapshot uses anymore.
 
+Verifying Pool Integrity
+------------------------
+
+The ``mirror verify`` command checks pool files for damage independently of the ``verify-mode``
+used during snapshot creation. It reports damage without repairing files and exits with a nonzero
+status if verification fails. Creating a snapshot in ``full`` verify mode repairs damaged files
+that are still needed by that snapshot and available from the repository.
+
+By default, the command reads each pool file and verifies its checksums. This can read tens of
+gigabytes for a large mirror, so consider scheduling it. For a faster check, use ``--mode size``.
+This detects files truncated to zero bytes, but not other size changes, because the pool does not
+store expected sizes. Files whose checksums identify empty content are accepted in either mode.
+For example:
+
+.. code-block:: console
+
+  proxmox-offline-mirror mirror verify debian-bookworm-security
+  proxmox-offline-mirror mirror verify debian-bookworm-security --mode size
+
+Without an ``id`` argument, all configured mirrors are verified (pools shared by multiple mirrors
+are only verified once):
+
+.. code-block:: console
+
+  proxmox-offline-mirror mirror verify
+
+.. note:: ``mirror verify`` and ``mirror gc`` act on all mirrors if no ``id`` is given.
+  ``mirror snapshot create`` and ``mirror snapshot prune`` require an ``id`` instead, and have
+  separate ``create-all`` and ``prune-all`` variants.
+
 Global Options
 --------------
 
