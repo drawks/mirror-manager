@@ -136,11 +136,6 @@ pub(crate) fn public_key() -> Result<openssl::pkey::PKey<openssl::pkey::Public>,
 #[api(
     input: {
         properties: {
-            config: {
-                type: String,
-                optional: true,
-                description: "Path to mirroring config file.",
-            },
             "output-format": {
                 schema: OUTPUT_FORMAT,
                 optional: true,
@@ -149,8 +144,8 @@ pub(crate) fn public_key() -> Result<openssl::pkey::PKey<openssl::pkey::Public>,
     },
  )]
 /// List subscription keys and their status
-async fn list_keys(config: Option<String>, param: Value) -> Result<(), Error> {
-    let config = config.unwrap_or_else(get_config_path);
+async fn list_keys(param: Value) -> Result<(), Error> {
+    let config = get_config_path();
 
     let (config, _digest) = proxmox_offline_mirror::config::config(&config)?;
     let config: Vec<SubscriptionKey> = config.convert_to_typed_array("subscription")?;
@@ -193,11 +188,6 @@ async fn list_keys(config: Option<String>, param: Value) -> Result<(), Error> {
 #[api(
     input: {
         properties: {
-            config: {
-                type: String,
-                optional: true,
-                description: "Path to mirroring config file.",
-            },
             key: {
                 schema: PROXMOX_SUBSCRIPTION_KEY_SCHEMA,
             },
@@ -205,8 +195,8 @@ async fn list_keys(config: Option<String>, param: Value) -> Result<(), Error> {
     },
  )]
 /// Add offline mirror key
-async fn add_mirror_key(config: Option<String>, key: String, _param: Value) -> Result<(), Error> {
-    let config = config.unwrap_or_else(get_config_path);
+async fn add_mirror_key(key: String, _param: Value) -> Result<(), Error> {
+    let config = get_config_path();
 
     let _lock = proxmox_offline_mirror::config::lock_config(&config)?;
 
@@ -263,11 +253,6 @@ async fn add_mirror_key(config: Option<String>, key: String, _param: Value) -> R
 #[api(
     input: {
         properties: {
-            config: {
-                type: String,
-                optional: true,
-                description: "Path to mirroring config file.",
-            },
             data: {
                 type: SubscriptionKey,
                 flatten: true,
@@ -282,13 +267,8 @@ async fn add_mirror_key(config: Option<String>, key: String, _param: Value) -> R
     },
  )]
 /// List subscription keys and their status
-async fn add_key(
-    config: Option<String>,
-    mut data: SubscriptionKey,
-    refresh: bool,
-    _param: Value,
-) -> Result<(), Error> {
-    let config = config.unwrap_or_else(get_config_path);
+async fn add_key(mut data: SubscriptionKey, refresh: bool, _param: Value) -> Result<(), Error> {
+    let config = get_config_path();
 
     let _lock = proxmox_offline_mirror::config::lock_config(&config)?;
 
@@ -338,11 +318,6 @@ async fn add_key(
 #[api(
     input: {
         properties: {
-            config: {
-                type: String,
-                optional: true,
-                description: "Path to mirroring config file.",
-            },
             key: {
                 schema: PROXMOX_SUBSCRIPTION_KEY_SCHEMA,
             },
@@ -354,8 +329,8 @@ async fn add_key(
     },
 )]
 /// Show (decoded) subscription config entry.
-pub fn show_key(config: Option<String>, key: String, param: Value) -> Result<(), Error> {
-    let config_file = config.unwrap_or_else(get_config_path);
+pub fn show_key(key: String, param: Value) -> Result<(), Error> {
+    let config_file = get_config_path();
 
     let (config, _digest) = proxmox_offline_mirror::config::config(&config_file)?;
 
@@ -377,11 +352,6 @@ pub fn show_key(config: Option<String>, key: String, param: Value) -> Result<(),
 #[api(
     input: {
         properties: {
-            config: {
-                type: String,
-                optional: true,
-                description: "Path to mirroring config file.",
-            },
             key: {
                 schema: PROXMOX_SUBSCRIPTION_KEY_SCHEMA,
             },
@@ -393,12 +363,8 @@ pub fn show_key(config: Option<String>, key: String, param: Value) -> Result<(),
     },
 )]
 /// Update subscription config entry.
-pub fn update_key(
-    update: SubscriptionKeyUpdater,
-    config: Option<String>,
-    key: String,
-) -> Result<(), Error> {
-    let config_file = config.unwrap_or_else(get_config_path);
+pub fn update_key(update: SubscriptionKeyUpdater, key: String) -> Result<(), Error> {
+    let config_file = get_config_path();
 
     let _lock = proxmox_offline_mirror::config::lock_config(&config_file)?;
 
@@ -422,11 +388,6 @@ pub fn update_key(
 #[api(
     input: {
         properties: {
-            config: {
-                type: String,
-                optional: true,
-                description: "Path to mirroring config file.",
-            },
             key: {
                 schema: PROXMOX_SUBSCRIPTION_KEY_SCHEMA,
                 optional: true,
@@ -435,8 +396,8 @@ pub fn update_key(
     },
 )]
 /// Refresh subscription key status.
-pub async fn refresh_keys(config: Option<String>, key: Option<String>) -> Result<(), Error> {
-    let config_file = config.unwrap_or_else(get_config_path);
+pub async fn refresh_keys(key: Option<String>) -> Result<(), Error> {
+    let config_file = get_config_path();
 
     let _lock = proxmox_offline_mirror::config::lock_config(&config_file)?;
 
@@ -501,11 +462,6 @@ pub async fn refresh_keys(config: Option<String>, key: Option<String>) -> Result
 #[api(
     input: {
         properties: {
-            config: {
-                type: String,
-                optional: true,
-                description: "Path to mirroring config file.",
-            },
             key: {
                 schema: PROXMOX_SUBSCRIPTION_KEY_SCHEMA,
             },
@@ -517,8 +473,8 @@ pub async fn refresh_keys(config: Option<String>, key: Option<String>) -> Result
     },
  )]
 /// Remove subscription key config entry.
-async fn remove_key(config: Option<String>, key: String, _param: Value) -> Result<Value, Error> {
-    let config_file = config.unwrap_or_else(get_config_path);
+async fn remove_key(key: String, _param: Value) -> Result<Value, Error> {
+    let config_file = get_config_path();
 
     let _lock = proxmox_offline_mirror::config::lock_config(&config_file)?;
 

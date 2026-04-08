@@ -55,11 +55,6 @@ fn pool_dedup_key(base_dir: &str) -> PathBuf {
 #[api(
     input: {
         properties: {
-            config: {
-                type: String,
-                optional: true,
-                description: "Path to mirroring config file.",
-            },
             id: {
                 schema: MIRROR_ID_SCHEMA,
             },
@@ -73,13 +68,8 @@ fn pool_dedup_key(base_dir: &str) -> PathBuf {
     },
  )]
 /// Create a repository snapshot, downloading any required files missing from the pool.
-async fn create_snapshot(
-    config: Option<String>,
-    id: String,
-    dry_run: bool,
-    _param: Value,
-) -> Result<(), Error> {
-    let config = config.unwrap_or_else(get_config_path);
+async fn create_snapshot(id: String, dry_run: bool, _param: Value) -> Result<(), Error> {
+    let config = get_config_path();
 
     let (section_config, _digest) = proxmox_offline_mirror::config::config(&config)?;
     let config: MirrorConfig = section_config.lookup("mirror", &id)?;
@@ -99,11 +89,6 @@ async fn create_snapshot(
 #[api(
     input: {
         properties: {
-            config: {
-                type: String,
-                optional: true,
-                description: "Path to mirroring config file.",
-            },
             "dry-run": {
                 type: bool,
                 optional: true,
@@ -114,12 +99,8 @@ async fn create_snapshot(
     },
  )]
 /// Create a snapshot of each configured mirror, downloading required files missing from the pool.
-async fn create_snapshots(
-    config: Option<String>,
-    dry_run: bool,
-    _param: Value,
-) -> Result<(), Error> {
-    let config = config.unwrap_or_else(get_config_path);
+async fn create_snapshots(dry_run: bool, _param: Value) -> Result<(), Error> {
+    let config = get_config_path();
 
     let (section_config, _digest) = proxmox_offline_mirror::config::config(&config)?;
     let mirrors: Vec<MirrorConfig> = section_config.convert_to_typed_array("mirror")?;
@@ -172,11 +153,6 @@ async fn create_snapshots(
 #[api(
     input: {
         properties: {
-            config: {
-                type: String,
-                optional: true,
-                description: "Path to mirroring config file.",
-            },
             id: {
                 schema: MIRROR_ID_SCHEMA,
                 optional: true,
@@ -189,13 +165,9 @@ async fn create_snapshots(
     },
  )]
 /// List existing repository snapshots.
-async fn list_snapshots(
-    config: Option<String>,
-    id: Option<String>,
-    param: Value,
-) -> Result<(), Error> {
+async fn list_snapshots(id: Option<String>, param: Value) -> Result<(), Error> {
     let output_format = get_output_format(&param);
-    let config = config.unwrap_or_else(get_config_path);
+    let config = get_config_path();
 
     let (config, _digest) = proxmox_offline_mirror::config::config(&config)?;
     let res = if let Some(id) = id {
@@ -245,11 +217,6 @@ async fn list_snapshots(
 #[api(
     input: {
         properties: {
-            config: {
-                type: String,
-                optional: true,
-                description: "Path to mirroring config file.",
-            },
             id: {
                 schema: MIRROR_ID_SCHEMA,
             },
@@ -264,13 +231,8 @@ async fn list_snapshots(
     },
  )]
 /// Remove a snapshot from a mirror. Its data is only freed by a garbage collection.
-async fn remove_snapshot(
-    config: Option<String>,
-    id: String,
-    snapshot: Snapshot,
-    _param: Value,
-) -> Result<(), Error> {
-    let config = config.unwrap_or_else(get_config_path);
+async fn remove_snapshot(id: String, snapshot: Snapshot, _param: Value) -> Result<(), Error> {
+    let config = get_config_path();
 
     let (config, _digest) = proxmox_offline_mirror::config::config(&config)?;
     let config: MirrorConfig = config.lookup("mirror", &id)?;
@@ -282,11 +244,6 @@ async fn remove_snapshot(
 #[api(
     input: {
         properties: {
-            config: {
-                type: String,
-                optional: true,
-                description: "Path to mirroring config file.",
-            },
             id: {
                 schema: MIRROR_ID_SCHEMA,
                 optional: true,
@@ -299,12 +256,8 @@ async fn remove_snapshot(
     },
  )]
 /// Run garbage collection on a mirror's pool, or on the pools of all mirrors if no ID is given.
-async fn garbage_collect(
-    config: Option<String>,
-    id: Option<String>,
-    _param: Value,
-) -> Result<(), Error> {
-    let config = config.unwrap_or_else(get_config_path);
+async fn garbage_collect(id: Option<String>, _param: Value) -> Result<(), Error> {
+    let config = get_config_path();
 
     let (config, _digest) = proxmox_offline_mirror::config::config(&config)?;
 
@@ -360,11 +313,6 @@ async fn garbage_collect(
 #[api(
     input: {
         properties: {
-            config: {
-                type: String,
-                optional: true,
-                description: "Path to mirroring config file.",
-            },
             id: {
                 schema: MIRROR_ID_SCHEMA,
             },
@@ -383,13 +331,12 @@ async fn garbage_collect(
  )]
 /// Print differences between two snapshots.
 async fn diff_snapshots(
-    config: Option<String>,
     id: String,
     snapshot: Snapshot,
     other_snapshot: Snapshot,
     _param: Value,
 ) -> Result<(), Error> {
-    let config = config.unwrap_or_else(get_config_path);
+    let config = get_config_path();
 
     let (config, _digest) = proxmox_offline_mirror::config::config(&config)?;
     let config: MirrorConfig = config.lookup("mirror", &id)?;

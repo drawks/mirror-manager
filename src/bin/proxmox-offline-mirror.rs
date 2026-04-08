@@ -6,9 +6,12 @@ use std::path::Path;
 use anyhow::{Error, bail, format_err};
 use proxmox_offline_mirror::config::SubscriptionKey;
 use proxmox_offline_mirror::subscription::{extract_mirror_key, refresh_mirror_key};
+use serde::Deserialize;
 use serde_json::Value;
 
-use proxmox_router::cli::{CliCommand, CliCommandMap, CliEnvironment, run_cli_command};
+use proxmox_router::cli::{
+    CliCommand, CliCommandMap, CommandLine, GlobalOptions, complete_file_name,
+};
 use proxmox_schema::api;
 use proxmox_section_config::SectionConfigData;
 use proxmox_subscription::ProductType;
@@ -772,24 +775,14 @@ fn action_add_key(config: &SectionConfigData) -> Result<SubscriptionKey, Error> 
     Ok(data)
 }
 
-#[api(
-    input: {
-        properties: {
-            config: {
-                type: String,
-                optional: true,
-                description: "Path to mirroring config file.",
-            },
-        },
-    },
-)]
+#[api]
 /// Interactive setup wizard.
-async fn setup(config: Option<String>, _param: Value) -> Result<(), Error> {
+async fn setup(_param: Value) -> Result<(), Error> {
     if !std::io::stdin().is_terminal() {
         bail!("Setup wizard can only run interactively.");
     }
 
-    let config_file = config.unwrap_or_else(get_config_path);
+    let config_file = get_config_path();
 
     let _lock = proxmox_offline_mirror::config::lock_config(&config_file)?;
 
@@ -877,19 +870,37 @@ async fn setup(config: Option<String>, _param: Value) -> Result<(), Error> {
     Ok(())
 }
 
-fn main() {
-    let rpcenv = CliEnvironment::new();
+#[api]
+#[derive(Default, Deserialize)]
+/// Global command line options.
+struct GlobalArgs {
+    /// Path to mirroring config file.
+    config: Option<String>,
+}
 
+fn main() {
     let cmd_def = CliCommandMap::new()
+        .global_option(
+            GlobalOptions::of::<GlobalArgs>().completion_cb("config", complete_file_name),
+        )
         .insert("setup", CliCommand::new(&API_METHOD_SETUP))
         .insert("config", config_commands())
         .insert("key", key_commands())
         .insert("medium", medium_commands())
-        .insert("mirror", mirror_commands());
+        .insert("mirror", mirror_commands())
+        .build();
 
-    run_cli_command(
-        cmd_def,
-        rpcenv,
-        Some(|future| proxmox_async::runtime::main(future)),
-    );
+    // Use `try_run` rather than `run`: `CommandLine::run` prints the error a second time after the
+    // command dispatcher already printed it, so every failure would otherwise show up twice on
+    // stderr. The dispatcher's print is the single source, so just exit non-zero on error.
+    let result = CommandLine::new(cmd_def)
+        .with_async(|future| proxmox_async::runtime::main(future))
+        .try_run(std::env::args(), |env| {
+            let args: GlobalArgs = env.take_global_option().unwrap_or_default();
+            set_config_path(args.config);
+            Ok(())
+        });
+    if result.is_err() {
+        std::process::exit(-1);
+    }
 }

@@ -161,6 +161,11 @@ subtest "config management" => sub {
     $out = pom_ok("config mirror list");
     like($out, qr/test-mirror/, "mirror listed");
 
+    # --config is a global option: accepted before the subcommand and, pointing at an empty
+    # config here, overriding the environment variable
+    $out = pom_ok("--config '$testdir/nonexistent.cfg' config mirror list");
+    unlike($out, qr/test-mirror/, "global --config before subcommand overrides env var");
+
     $out = pom_ok("config mirror show --id test-mirror");
     like($out, qr/testing main/, "mirror show has repository");
 };

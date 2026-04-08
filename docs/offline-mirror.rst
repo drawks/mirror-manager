@@ -111,11 +111,23 @@ After removing a snapshot with ``proxmox-offline-mirror mirror snapshot remove``
 ``proxmox-offline-mirror mirror gc`` invocation is needed to trigger the garbage collection to
 actually remove any contents from the underlying hard link pool that are no longer needed.
 
+Global Options
+--------------
+
+``--config <path>``
+  Path to the mirroring config file. Can be placed anywhere on the command line
+  (before or after the subcommand). If omitted, the ``PROXMOX_OFFLINE_MIRROR_CONFIG``
+  environment variable is used, falling back to ``/etc/proxmox-offline-mirror.cfg``.
+
 .. _env_vars :
 
 Environment Variables
 ---------------------
 
+
+``PROXMOX_OFFLINE_MIRROR_CONFIG``
+  Path to the mirroring config file, if ``--config`` is not given. Defaults to
+  ``/etc/proxmox-offline-mirror.cfg``.
 
 ``ALL_PROXY``
   When set, proxmox-offline-mirror uses the specified HTTP proxy for all

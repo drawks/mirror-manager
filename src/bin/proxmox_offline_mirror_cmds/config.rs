@@ -1,6 +1,7 @@
 use std::env;
 use std::fs::remove_dir_all;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use anyhow::{Error, bail};
 use serde_json::Value;
@@ -17,9 +18,21 @@ use proxmox_offline_mirror::config::{
 use proxmox_offline_mirror::mirror;
 use proxmox_offline_mirror::types::{MEDIA_ID_SCHEMA, MIRROR_ID_SCHEMA};
 
+static CONFIG_PATH: OnceLock<String> = OnceLock::new();
+
+pub fn set_config_path(path: Option<String>) {
+    let path = path.unwrap_or_else(|| {
+        env::var("PROXMOX_OFFLINE_MIRROR_CONFIG")
+            .unwrap_or_else(|_| "/etc/proxmox-offline-mirror.cfg".to_string())
+    });
+    CONFIG_PATH.set(path).expect("config path already set");
+}
+
 pub fn get_config_path() -> String {
-    env::var("PROXMOX_OFFLINE_MIRROR_CONFIG")
-        .unwrap_or_else(|_| "/etc/proxmox-offline-mirror.cfg".to_string())
+    CONFIG_PATH.get().cloned().unwrap_or_else(|| {
+        env::var("PROXMOX_OFFLINE_MIRROR_CONFIG")
+            .unwrap_or_else(|_| "/etc/proxmox-offline-mirror.cfg".to_string())
+    })
 }
 
 pub const LIST_MIRRORS_RETURN_TYPE: ReturnType = ReturnType {
@@ -45,11 +58,6 @@ pub const SHOW_MEDIUM_RETURN_TYPE: ReturnType = ReturnType {
 #[api(
     input: {
         properties: {
-            config: {
-                type: String,
-                optional: true,
-                description: "Path to mirroring config file.",
-            },
             "output-format": {
                 schema: OUTPUT_FORMAT,
                 optional: true,
@@ -58,8 +66,8 @@ pub const SHOW_MEDIUM_RETURN_TYPE: ReturnType = ReturnType {
     },
  )]
 /// List configured mirrors
-async fn list_mirror(config: Option<String>, param: Value) -> Result<Value, Error> {
-    let config = config.unwrap_or_else(get_config_path);
+async fn list_mirror(param: Value) -> Result<Value, Error> {
+    let config = get_config_path();
 
     let (config, _digest) = proxmox_offline_mirror::config::config(&config)?;
     let config: Vec<MirrorConfig> = config.convert_to_typed_array("mirror")?;
@@ -85,11 +93,6 @@ async fn list_mirror(config: Option<String>, param: Value) -> Result<Value, Erro
 #[api(
     input: {
         properties: {
-            config: {
-                type: String,
-                optional: true,
-                description: "Path to mirroring config file.",
-            },
             id: {
                 schema: MIRROR_ID_SCHEMA,
             },
@@ -101,8 +104,8 @@ async fn list_mirror(config: Option<String>, param: Value) -> Result<Value, Erro
     },
  )]
 /// Show full mirror config
-async fn show_mirror(config: Option<String>, id: String, param: Value) -> Result<Value, Error> {
-    let config = config.unwrap_or_else(get_config_path);
+async fn show_mirror(id: String, param: Value) -> Result<Value, Error> {
+    let config = get_config_path();
 
     let (config, _digest) = proxmox_offline_mirror::config::config(&config)?;
     let mut config = config.lookup_json("mirror", &id)?;
@@ -121,11 +124,6 @@ async fn show_mirror(config: Option<String>, id: String, param: Value) -> Result
     protected: true,
     input: {
         properties: {
-            config: {
-                type: String,
-                optional: true,
-                description: "Path to mirroring config file.",
-            },
             data: {
                 type: MirrorConfig,
                 flatten: true,
@@ -138,12 +136,8 @@ async fn show_mirror(config: Option<String>, id: String, param: Value) -> Result
     },
 )]
 /// Create new mirror config entry.
-async fn add_mirror(
-    config: Option<String>,
-    data: MirrorConfig,
-    _param: Value,
-) -> Result<Value, Error> {
-    let config = config.unwrap_or_else(get_config_path);
+async fn add_mirror(data: MirrorConfig, _param: Value) -> Result<Value, Error> {
+    let config = get_config_path();
 
     let _lock = proxmox_offline_mirror::config::lock_config(&config)?;
 
@@ -164,11 +158,6 @@ async fn add_mirror(
 #[api(
     input: {
         properties: {
-            config: {
-                type: String,
-                optional: true,
-                description: "Path to mirroring config file.",
-            },
             id: {
                 schema: MIRROR_ID_SCHEMA,
             },
@@ -184,13 +173,8 @@ async fn add_mirror(
     },
  )]
 /// Remove mirror config entry.
-async fn remove_mirror(
-    config: Option<String>,
-    id: String,
-    remove_data: bool,
-    _param: Value,
-) -> Result<Value, Error> {
-    let config_file = config.unwrap_or_else(get_config_path);
+async fn remove_mirror(id: String, remove_data: bool, _param: Value) -> Result<Value, Error> {
+    let config_file = get_config_path();
 
     let _lock = proxmox_offline_mirror::config::lock_config(&config_file)?;
 
@@ -217,11 +201,6 @@ async fn remove_mirror(
 #[api(
     input: {
         properties: {
-            config: {
-                type: String,
-                optional: true,
-                description: "Path to mirroring config file.",
-            },
             id: {
                 schema: MIRROR_ID_SCHEMA,
             },
@@ -233,12 +212,8 @@ async fn remove_mirror(
     },
 )]
 /// Update mirror config entry.
-pub fn update_mirror(
-    update: MirrorConfigUpdater,
-    config: Option<String>,
-    id: String,
-) -> Result<(), Error> {
-    let config_file = config.unwrap_or_else(get_config_path);
+pub fn update_mirror(update: MirrorConfigUpdater, id: String) -> Result<(), Error> {
+    let config_file = get_config_path();
 
     let _lock = proxmox_offline_mirror::config::lock_config(&config_file)?;
 
@@ -289,11 +264,6 @@ pub fn update_mirror(
 #[api(
     input: {
         properties: {
-            config: {
-                type: String,
-                optional: true,
-                description: "Path to mirroring config file.",
-            },
             "output-format": {
                 schema: OUTPUT_FORMAT,
                 optional: true,
@@ -302,8 +272,8 @@ pub fn update_mirror(
     },
  )]
 /// List configured media.
-async fn list_media(config: Option<String>, param: Value) -> Result<Value, Error> {
-    let config = config.unwrap_or_else(get_config_path);
+async fn list_media(param: Value) -> Result<Value, Error> {
+    let config = get_config_path();
 
     let (config, _digest) = proxmox_offline_mirror::config::config(&config)?;
     let config: Vec<MediaConfig> = config.convert_to_typed_array("medium")?;
@@ -329,11 +299,6 @@ async fn list_media(config: Option<String>, param: Value) -> Result<Value, Error
 #[api(
     input: {
         properties: {
-            config: {
-                type: String,
-                optional: true,
-                description: "Path to mirroring config file.",
-            },
             id: {
                 schema: MEDIA_ID_SCHEMA,
             },
@@ -345,8 +310,8 @@ async fn list_media(config: Option<String>, param: Value) -> Result<Value, Error
     },
  )]
 /// Show full medium config entry.
-async fn show_medium(config: Option<String>, id: String, param: Value) -> Result<Value, Error> {
-    let config = config.unwrap_or_else(get_config_path);
+async fn show_medium(id: String, param: Value) -> Result<Value, Error> {
+    let config = get_config_path();
 
     let (config, _digest) = proxmox_offline_mirror::config::config(&config)?;
     let mut config = config.lookup_json("medium", &id)?;
@@ -365,11 +330,6 @@ async fn show_medium(config: Option<String>, id: String, param: Value) -> Result
     protected: true,
     input: {
         properties: {
-            config: {
-                type: String,
-                optional: true,
-                description: "Path to mirroring config file.",
-            },
             data: {
                 type: MediaConfig,
                 flatten: true,
@@ -382,12 +342,8 @@ async fn show_medium(config: Option<String>, id: String, param: Value) -> Result
     },
 )]
 /// Create new medium config entry.
-async fn add_medium(
-    config: Option<String>,
-    data: MediaConfig,
-    _param: Value,
-) -> Result<Value, Error> {
-    let config = config.unwrap_or_else(get_config_path);
+async fn add_medium(data: MediaConfig, _param: Value) -> Result<Value, Error> {
+    let config = get_config_path();
 
     let _lock = proxmox_offline_mirror::config::lock_config(&config)?;
 
@@ -408,11 +364,6 @@ async fn add_medium(
 #[api(
     input: {
         properties: {
-            config: {
-                type: String,
-                optional: true,
-                description: "Path to mirroring config file.",
-            },
             id: {
                 schema: MEDIA_ID_SCHEMA,
             },
@@ -428,13 +379,8 @@ async fn add_medium(
     },
  )]
 /// Remove medium config entry.
-async fn remove_medium(
-    config: Option<String>,
-    id: String,
-    remove_data: bool,
-    _param: Value,
-) -> Result<Value, Error> {
-    let config_file = config.unwrap_or_else(get_config_path);
+async fn remove_medium(id: String, remove_data: bool, _param: Value) -> Result<Value, Error> {
+    let config_file = get_config_path();
 
     let _lock = proxmox_offline_mirror::config::lock_config(&config_file)?;
 
@@ -464,11 +410,6 @@ async fn remove_medium(
 #[api(
     input: {
         properties: {
-            config: {
-                type: String,
-                optional: true,
-                description: "Path to mirroring config file.",
-            },
             id: {
                 schema: MEDIA_ID_SCHEMA,
             },
@@ -480,12 +421,8 @@ async fn remove_medium(
     },
 )]
 /// Update medium config entry.
-pub fn update_medium(
-    update: MediaConfigUpdater,
-    config: Option<String>,
-    id: String,
-) -> Result<(), Error> {
-    let config_file = config.unwrap_or_else(get_config_path);
+pub fn update_medium(update: MediaConfigUpdater, id: String) -> Result<(), Error> {
+    let config_file = get_config_path();
 
     let _lock = proxmox_offline_mirror::config::lock_config(&config_file)?;
 

@@ -20,11 +20,6 @@ use super::get_config_path;
 #[api(
     input: {
         properties: {
-            config: {
-                type: String,
-                optional: true,
-                description: "Path to mirroring config file.",
-            },
             id: {
                 schema: MEDIA_ID_SCHEMA,
             },
@@ -36,12 +31,8 @@ use super::get_config_path;
     },
  )]
 /// Garbage collect all mirrors on a medium.
-async fn garbage_collect(
-    config: Option<String>,
-    id: String,
-    _param: Value,
-) -> Result<Value, Error> {
-    let config = config.unwrap_or_else(get_config_path);
+async fn garbage_collect(id: String, _param: Value) -> Result<Value, Error> {
+    let config = get_config_path();
 
     let (section_config, _digest) = proxmox_offline_mirror::config::config(&config)?;
     let config: MediaConfig = section_config.lookup("medium", &id)?;
@@ -54,11 +45,6 @@ async fn garbage_collect(
 #[api(
     input: {
         properties: {
-            config: {
-                type: String,
-                optional: true,
-                description: "Path to mirroring config file.",
-            },
             id: {
                 schema: MEDIA_ID_SCHEMA,
             },
@@ -70,8 +56,8 @@ async fn garbage_collect(
     },
  )]
 /// Print status of a medium
-async fn status(config: Option<String>, id: String, _param: Value) -> Result<Value, Error> {
-    let config = config.unwrap_or_else(get_config_path);
+async fn status(id: String, _param: Value) -> Result<Value, Error> {
+    let config = get_config_path();
 
     let (section_config, _digest) = proxmox_offline_mirror::config::config(&config)?;
     let medium_config: MediaConfig = section_config.lookup("medium", &id)?;
@@ -172,11 +158,6 @@ fn get_subscription_keys(
 #[api(
     input: {
         properties: {
-            config: {
-                type: String,
-                optional: true,
-                description: "Path to mirroring config file.",
-            },
             id: {
                 schema: MEDIA_ID_SCHEMA,
             },
@@ -190,13 +171,8 @@ fn get_subscription_keys(
     },
  )]
 /// Sync a medium
-async fn sync(
-    config: Option<String>,
-    id: String,
-    keys_only: bool,
-    _param: Value,
-) -> Result<Value, Error> {
-    let config = config.unwrap_or_else(get_config_path);
+async fn sync(id: String, keys_only: bool, _param: Value) -> Result<Value, Error> {
+    let config = get_config_path();
 
     let (section_config, _digest) = proxmox_offline_mirror::config::config(&config)?;
     let config: MediaConfig = section_config.lookup("medium", &id)?;
@@ -221,11 +197,6 @@ async fn sync(
 #[api(
     input: {
         properties: {
-            config: {
-                type: String,
-                optional: true,
-                description: "Path to mirroring config file.",
-            },
             id: {
                 schema: MEDIA_ID_SCHEMA,
             },
@@ -239,13 +210,8 @@ async fn sync(
     },
  )]
 /// Diff a medium
-async fn diff(
-    config: Option<String>,
-    id: String,
-    verbose: bool,
-    _param: Value,
-) -> Result<Value, Error> {
-    let config = config.unwrap_or_else(get_config_path);
+async fn diff(id: String, verbose: bool, _param: Value) -> Result<Value, Error> {
+    let config = get_config_path();
 
     let (section_config, _digest) = proxmox_offline_mirror::config::config(&config)?;
     let config: MediaConfig = section_config.lookup("medium", &id)?;

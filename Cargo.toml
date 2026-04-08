@@ -29,7 +29,7 @@ proxmox-apt-api-types = "3.0"
 proxmox-async = "0.5"
 proxmox-base64 = "1"
 proxmox-http = { version = "1", features = [ "client-sync", "client-trait" ]}
-proxmox-router = { version = "3", features = [ "cli" ], default-features = false }
+proxmox-router = { version = "3.2.9", features = [ "cli" ], default-features = false }
 proxmox-schema = { version = "5", features = [ "api-macro" ] }
 proxmox-section-config = "3"
 proxmox-serde = "1"
