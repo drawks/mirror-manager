@@ -33,6 +33,6 @@ proxmox-router = { version = "3", features = [ "cli" ], default-features = false
 proxmox-schema = { version = "5", features = [ "api-macro" ] }
 proxmox-section-config = "3"
 proxmox-serde = "1"
-proxmox-subscription = { version = "1", features = [ "api-types" ] }
+proxmox-subscription = { version = "1.0.2", features = [ "api-types" ] }
 proxmox-sys = { version = "1", features = [ "timer" ] }
 proxmox-time = "2"
