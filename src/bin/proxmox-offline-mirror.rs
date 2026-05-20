@@ -257,10 +257,14 @@ fn action_add_mirror(config: &SectionConfigData) -> Result<Vec<MirrorConfig>, Er
                     Quincy,
                     Reef,
                     Squid,
+                    Tentacle,
                 }
 
                 let releases = match release {
-                    Release::Trixie => vec![(CephRelease::Squid, "Squid (19.x)")],
+                    Release::Trixie => vec![
+                        (CephRelease::Squid, "Squid (19.x)"),
+                        (CephRelease::Tentacle, "Tentacle (20.x)"),
+                    ],
                     Release::Bookworm => vec![
                         (CephRelease::Quincy, "Quincy (17.x)"),
                         (CephRelease::Reef, "Reef (18.x)"),
@@ -320,6 +324,7 @@ fn action_add_mirror(config: &SectionConfigData) -> Result<Vec<MirrorConfig>, Er
                     CephRelease::Quincy => "quincy",
                     CephRelease::Reef => "reef",
                     CephRelease::Squid => "squid",
+                    CephRelease::Tentacle => "tentacle",
                 };
 
                 let url = format!("{base_url}-{ceph_release} {release} {components}");
