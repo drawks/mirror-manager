@@ -1,3 +1,22 @@
+rust-proxmox-offline-mirror (0.7.4) trixie; urgency=medium
+
+  * fix #6895: wizard: include non-free-firmware in auto-added Debian repos
+    to match the behavior of the Debian installer; the non-free component
+    remains opt-in only.
+
+  * fix mirror: fsync flag was wrongly tied to the verify setting, which
+    could skip fsyncs when sync was enabled but verify disabled, risking
+    data loss on crash.
+
+  * subscription: adapt key handling to support multiple server ID
+    candidates; new keys use the first candidate, existing keys keep their
+    stored server ID, managed offline keys match any candidate.
+
+  * wizard: add Ceph Tentacle (20.x) to the selectable repositories for
+    Trixie-based setups.
+
+ -- Proxmox Support Team <support@proxmox.com>  Tue, 19 May 2026 21:45:45 +0200
+
 rust-proxmox-offline-mirror (0.7.3) trixie; urgency=medium
 
   * wizard: fix regression with key path selection for Bookworm releases.
