@@ -45,6 +45,13 @@ fn get_subscription_key(
     }
 }
 
+/// Dedup key for operations that run once per pool: mirrors sharing a base dir share the pool,
+/// but configured spellings of the same directory can differ (trailing slash, a symlinked
+/// prefix), so resolve the path and fall back to the literal one if resolution fails.
+fn pool_dedup_key(base_dir: &str) -> PathBuf {
+    std::fs::canonicalize(base_dir).unwrap_or_else(|_| PathBuf::from(base_dir))
+}
+
 #[api(
     input: {
         properties: {
@@ -311,7 +318,7 @@ async fn garbage_collect(
         let mut base_dirs = HashSet::new();
 
         for mirror_config in config.convert_to_typed_array::<MirrorConfig>("mirror")? {
-            if base_dirs.insert(mirror_config.base_dir.clone()) {
+            if base_dirs.insert(pool_dedup_key(&mirror_config.base_dir)) {
                 match mirror::gc(&mirror_config) {
                     Ok((count, size)) => {
                         println!(
