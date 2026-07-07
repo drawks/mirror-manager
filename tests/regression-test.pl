@@ -3,7 +3,7 @@
 # Regression test suite for proxmox-offline-mirror.
 #
 # Requires: setup-test-repo.pl in the same directory, a built binary.
-# Requires: faketime, python3 (http.server), sq, timeout (coreutils)
+# Requires: faketime, python3 (http.server), sq, xz, timeout (coreutils)
 #
 # Usage: regression-test.pl [path-to-binary]
 
@@ -26,7 +26,7 @@ my $pom_bin = $ARGV[0] // "$script_dir/../target/debug/proxmox-offline-mirror";
 die "ERROR: binary not found at $pom_bin - build first with 'cargo build'\n"
     unless -x $pom_bin;
 
-for my $cmd (qw(faketime python3 sq timeout)) {
+for my $cmd (qw(faketime python3 sq timeout xz)) {
     system("command -v $cmd >/dev/null 2>&1") == 0
         or die "ERROR: $cmd not found\n";
 }
@@ -450,6 +450,89 @@ subtest "snapshot diff" => sub {
     like($out, qr/added 0 file/, "no files added between identical snapshots");
     like($out, qr/removed 0 file/, "no files removed between identical snapshots");
     like($out, qr/ 0 file\(s\) diff/, "no files changed between identical snapshots");
+};
+
+subtest "snapshot diff --packages" => sub {
+    # identical snapshots have identical package indices
+    $out = pom_ok("mirror snapshot diff test-mirror '$snap1' '$snap2' --packages");
+    like(
+        $out,
+        qr/Binary packages: 0 added, 0 removed, 0 changed/,
+        "no package changes between identical snapshots",
+    );
+
+    # add a brand-new package and a second version of an existing one, then snapshot the
+    # changed repository and diff the package sets against the original snapshot
+    add_package('test-baz', '1.0-1');
+    add_package('test-bar', '2.1-1');
+    advance_time();
+    pom_ok("mirror snapshot create test-mirror");
+    $out = pom_ok("mirror snapshot list test-mirror");
+    my @snaps = $out =~ /^- (\S+)/mg;
+    my $snap_pkg = $snaps[-1];
+
+    $out = pom_ok("mirror snapshot diff test-mirror '$snap1' '$snap_pkg' --packages");
+    like(
+        $out,
+        qr/Binary packages: 1 added, 0 removed, 1 changed/,
+        "new and changed package detected",
+    );
+    like($out, qr/\+ test-baz:amd64 1\.0-1/, "new package listed as added");
+    like(
+        $out,
+        qr/~ test-bar:amd64 2\.0-1 -> 2\.1-1/,
+        "bumped package listed as changed",
+    );
+
+    # some repository build tools ship only compressed indices; simulate that by dropping the
+    # plain index from the new snapshot and check the diff falls back to Packages.gz
+    my $index_dir = "$mirror_dir/$snap_pkg/dists/testing/main/binary-amd64";
+    my $plain = PVE::Tools::file_get_contents("$index_dir/Packages");
+    unlink("$index_dir/Packages") or die "unlink Packages: $!\n";
+    $out = pom_ok("mirror snapshot diff test-mirror '$snap1' '$snap_pkg' --packages");
+    like(
+        $out,
+        qr/Binary packages: 1 added, 0 removed, 1 changed/,
+        "diff falls back to a compressed index",
+    );
+
+    # a repository may publish its index as .lzma only, which the Release file parser accepts,
+    # so the diff has to read that variant as well instead of reporting an empty package set
+    for my $leftover (glob("$index_dir/Packages.*")) {
+        unlink($leftover) or die "unlink $leftover: $!\n";
+    }
+    open(my $pipe, '|-', "xz --format=lzma -c > '$index_dir/Packages.lzma'")
+        or die "spawn xz: $!\n";
+    print {$pipe} $plain;
+    close($pipe) or die "xz failed\n";
+    $out = pom_ok("mirror snapshot diff test-mirror '$snap1' '$snap_pkg' --packages");
+    like(
+        $out,
+        qr/Binary packages: 1 added, 0 removed, 1 changed/,
+        "diff reads an lzma-only index",
+    );
+
+    # and a snapshot without any index tree is an error rather than a repository that lost
+    # every one of its packages
+    my $broken = "$mirror_dir/broken-snapshot";
+    rename("$mirror_dir/$snap_pkg", $broken) or die "rename: $!\n";
+    mkdir("$mirror_dir/$snap_pkg") or die "mkdir: $!\n";
+    pom_fails(
+        "mirror snapshot diff test-mirror '$snap1' '$snap_pkg' --packages",
+        "a snapshot without a dists tree is reported as incomplete",
+        qr/no 'dists' directory, it looks incomplete/,
+    );
+    rmdir("$mirror_dir/$snap_pkg") or die "rmdir: $!\n";
+    rename($broken, "$mirror_dir/$snap_pkg") or die "rename back: $!\n";
+
+    # drop the extra snapshot again so later snapshot-count assertions are unaffected; it is the
+    # newest, so this also exercises re-pointing the latest symlink on removal
+    pom_ok("mirror snapshot remove test-mirror '$snap_pkg'");
+    is(
+        readlink("$mirror_dir/last") // 'MISSING',
+        $snap3,
+        "latest symlink re-pointed to newest remaining snapshot",
+    );
 };
 
 subtest "snapshot removal" => sub {

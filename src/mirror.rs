@@ -1,5 +1,5 @@
 use std::cmp::max;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -24,7 +24,7 @@ use crate::snapshot_name::{
     fixup_latest_symlink_for_removal, list_snapshot_names, validate_symlink_name,
 };
 use crate::types::VerifyMode;
-use crate::types::{Diff, SNAPSHOT_REGEX, Snapshot};
+use crate::types::{Diff, PackageDelta, PackageDiff, SNAPSHOT_REGEX, Snapshot};
 use crate::{FetchResult, Progress, convert_repo_line};
 
 use proxmox_apt::deb822::{
@@ -1872,4 +1872,206 @@ pub fn diff_snapshots(
         Path::new(&format!("{snapshot}")),
         Path::new(&format!("{other_snapshot}")),
     )
+}
+
+/// Collect a package -> version(s) map from a snapshot's stored indices.
+///
+/// `source` selects the `Sources` (source package) indices over the `Packages` (binary package)
+/// ones. Binary packages are keyed as `<name>:<arch>` so the same name on different architectures
+/// stays distinct; source packages are keyed by their plain name. Snapshot creation writes the
+/// uncompressed index whenever the Release file references one, so that is preferred; for
+/// repositories shipping only compressed indices a compressed variant is read instead, with one
+/// index per directory so nothing is counted twice. The recognized variants are the ones
+/// `proxmox-apt` accepts in a Release file, so no index a snapshot can hold is missed.
+fn collect_snapshot_packages(
+    snapshot_dir: &Path,
+    source: bool,
+) -> Result<BTreeMap<String, BTreeSet<String>>, Error> {
+    let index_name = if source { "Sources" } else { "Packages" };
+    let mut packages: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    let dists = snapshot_dir.join("dists");
+    if !dists.is_dir() {
+        // Every mirrored repository stores at least its Release file below `dists`, so a
+        // snapshot without that directory is damaged. Reporting an empty package set here
+        // would present it as a repository that simply lost all its packages.
+        bail!("snapshot {snapshot_dir:?} has no 'dists' directory, it looks incomplete");
+    }
+
+    // rank per directory: the plain index wins, compressed variants are fallbacks
+    let mut candidates: BTreeMap<PathBuf, (u8, PathBuf, Option<CompressionType>)> = BTreeMap::new();
+    for entry in walkdir::WalkDir::new(&dists) {
+        let entry = entry?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Some(variant) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix(index_name))
+        else {
+            continue;
+        };
+        let (rank, compression) = match variant {
+            "" => (0, None),
+            ".gz" => (1, Some(CompressionType::Gzip)),
+            ".xz" => (2, Some(CompressionType::Xz)),
+            ".bz2" => (3, Some(CompressionType::Bzip2)),
+            ".lzma" => (4, Some(CompressionType::Lzma)),
+            _ => continue,
+        };
+        let Some(dir) = entry.path().parent() else {
+            continue;
+        };
+        let better = candidates
+            .get(dir)
+            .is_none_or(|(best_rank, ..)| rank < *best_rank);
+        if better {
+            candidates.insert(dir.to_path_buf(), (rank, entry.into_path(), compression));
+        }
+    }
+
+    for (_, path, compression) in candidates.into_values() {
+        let raw = std::fs::read(&path)?;
+        let with_context = |err: Error| format_err!("failed to parse {path:?} - {err}");
+        let data = decompress(&raw, compression, None).map_err(with_context)?;
+        if source {
+            let parsed: SourcesFile = data[..].try_into().map_err(with_context)?;
+            for package in parsed.source_packages {
+                packages
+                    .entry(package.package)
+                    .or_default()
+                    .insert(package.version);
+            }
+        } else {
+            let parsed: PackagesFile = data[..].try_into().map_err(with_context)?;
+            for package in parsed.files {
+                packages
+                    .entry(format!("{}:{}", package.package, package.architecture))
+                    .or_default()
+                    .insert(package.version);
+            }
+        }
+    }
+
+    Ok(packages)
+}
+
+/// Diff two package -> version(s) maps into added/removed/changed lists, each sorted by name
+/// (inherited from the `BTreeMap` iteration order).
+fn diff_package_maps(
+    old: &BTreeMap<String, BTreeSet<String>>,
+    new: &BTreeMap<String, BTreeSet<String>>,
+) -> PackageDiff {
+    let versions = |set: &BTreeSet<String>| set.iter().cloned().collect::<Vec<_>>();
+    let mut diff = PackageDiff::default();
+
+    for (name, old_versions) in old {
+        match new.get(name) {
+            None => diff.removed.push(PackageDelta {
+                name: name.clone(),
+                old_versions: versions(old_versions),
+                new_versions: Vec::new(),
+            }),
+            Some(new_versions) if new_versions != old_versions => diff.changed.push(PackageDelta {
+                name: name.clone(),
+                old_versions: versions(old_versions),
+                new_versions: versions(new_versions),
+            }),
+            Some(_) => {}
+        }
+    }
+
+    for (name, new_versions) in new {
+        if !old.contains_key(name) {
+            diff.added.push(PackageDelta {
+                name: name.clone(),
+                old_versions: Vec::new(),
+                new_versions: versions(new_versions),
+            });
+        }
+    }
+
+    diff
+}
+
+/// Compute the package-level differences between two snapshots.
+///
+/// `source` selects source packages (`Sources` indices) over binary packages (`Packages`).
+pub fn diff_snapshot_packages(
+    config: &MirrorConfig,
+    snapshot: &Snapshot,
+    other_snapshot: &Snapshot,
+    source: bool,
+) -> Result<PackageDiff, Error> {
+    let base = mirror_dir(config);
+    let snapshot_dir = base.join(snapshot.to_string());
+    let other_dir = base.join(other_snapshot.to_string());
+
+    let pool = pool(config)?;
+    // Shared lock so a concurrent snapshot removal (exclusive) cannot pull the indices out from
+    // under us mid-read; the existence checks must run under it too, or a removal in between
+    // would yield a misleading everything-removed diff instead of an error.
+    let _lock = pool.lock_shared()?;
+
+    for (snap, dir) in [(snapshot, &snapshot_dir), (other_snapshot, &other_dir)] {
+        if !dir.is_dir() {
+            bail!("snapshot '{snap}' does not exist");
+        }
+    }
+
+    let old = collect_snapshot_packages(&snapshot_dir, source)?;
+    let new = collect_snapshot_packages(&other_dir, source)?;
+    Ok(diff_package_maps(&old, &new))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pkg_map(entries: &[(&str, &[&str])]) -> BTreeMap<String, BTreeSet<String>> {
+        entries
+            .iter()
+            .map(|(name, versions)| {
+                (
+                    name.to_string(),
+                    versions.iter().map(|v| v.to_string()).collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_diff_package_maps() {
+        let old = pkg_map(&[
+            ("keep:amd64", &["1.0"]),
+            ("gone:amd64", &["2.0"]),
+            ("bump:amd64", &["3.0"]),
+            ("multi:amd64", &["1.0"]),
+        ]);
+        let new = pkg_map(&[
+            ("keep:amd64", &["1.0"]),
+            ("bump:amd64", &["3.1"]),
+            ("multi:amd64", &["1.0", "1.1"]),
+            ("fresh:amd64", &["0.1"]),
+        ]);
+
+        let diff = diff_package_maps(&old, &new);
+
+        // unchanged packages appear in no list; added/removed/changed sorted by name
+        let added: Vec<_> = diff.added.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(added, vec!["fresh:amd64"]);
+        assert_eq!(diff.added[0].new_versions, vec!["0.1"]);
+
+        let removed: Vec<_> = diff.removed.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(removed, vec!["gone:amd64"]);
+        assert_eq!(diff.removed[0].old_versions, vec!["2.0"]);
+
+        let changed: Vec<_> = diff.changed.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(changed, vec!["bump:amd64", "multi:amd64"]);
+        assert_eq!(diff.changed[0].old_versions, vec!["3.0"]);
+        assert_eq!(diff.changed[0].new_versions, vec!["3.1"]);
+        // a growing version set counts as changed and reports both versions sorted
+        assert_eq!(diff.changed[1].new_versions, vec!["1.0", "1.1"]);
+    }
 }

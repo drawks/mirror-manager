@@ -220,6 +220,10 @@ sub regenerate_repo() {
     make_path($dist_dir);
 
     my $packages_rel = "dists/$suite/$component/binary-$arch/Packages";
+    # NOTE: dpkg-scanpackages keeps only the newest version per package by default (hence the
+    # silenced "repeated package" warning); --add-package relies on that to turn a version bump
+    # into a *changed* index entry, which the regression test asserts verbatim. Don't "fix" this
+    # with --multiversion.
     run_command(
         "cd '$repo_dir' && dpkg-scanpackages --arch '$arch' pool/main > '$packages_rel' 2>/dev/null",
         quiet => 1,

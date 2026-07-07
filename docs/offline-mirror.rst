@@ -337,6 +337,27 @@ Pruning uses the per-mirror lock described above and fails if it cannot acquire 
 five seconds. ``prune-all`` skips a busy mirror, continues with the others, and exits with an error.
 A dry run does not acquire the lock.
 
+Comparing Snapshots
+-------------------
+
+The ``mirror snapshot diff`` command shows what changed between two snapshots. By default it lists
+the stored files that were added, removed, or changed:
+
+.. code-block:: console
+
+  proxmox-offline-mirror mirror snapshot diff debian-bookworm-security <older> <newer>
+
+Replace ``<older>`` and ``<newer>`` with the snapshot timestamps shown by ``mirror snapshot list``.
+Pass ``--packages`` to compare the package indices instead. This lists binary and source packages
+that were added or removed, or whose versions changed:
+
+.. code-block:: console
+
+  proxmox-offline-mirror mirror snapshot diff debian-bookworm-security <older> <newer> --packages
+
+Binary packages are reported as ``<name>:<architecture>``; a package that appears with a different
+version in the newer snapshot is reported as changed, showing both versions.
+
 Space Management
 ----------------
 

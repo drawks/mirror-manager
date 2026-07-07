@@ -464,6 +464,12 @@ async fn garbage_collect(id: Option<String>, _param: Value) -> Result<(), Error>
             other_snapshot: {
                 type: Snapshot,
             },
+            packages: {
+                type: bool,
+                optional: true,
+                default: false,
+                description: "List differences per binary and source package instead of per stored file.",
+            },
             "output-format": {
                 schema: OUTPUT_FORMAT,
                 optional: true,
@@ -476,12 +482,43 @@ async fn diff_snapshots(
     id: String,
     snapshot: Snapshot,
     other_snapshot: Snapshot,
+    packages: bool,
     _param: Value,
 ) -> Result<(), Error> {
     let config = get_config_path();
 
     let (config, _digest) = proxmox_offline_mirror::config::config(&config)?;
     let config: MirrorConfig = config.lookup("mirror", &id)?;
+
+    if packages {
+        for (kind, source) in [("Binary", false), ("Source", true)] {
+            let diff = mirror::diff_snapshot_packages(&config, &snapshot, &other_snapshot, source)?;
+            println!(
+                "{kind} packages: {} added, {} removed, {} changed",
+                diff.added.len(),
+                diff.removed.len(),
+                diff.changed.len(),
+            );
+            let versions = |v: &[String]| v.join(", ");
+            for delta in &diff.added {
+                println!("\t+ {} {}", delta.name, versions(&delta.new_versions));
+            }
+            for delta in &diff.removed {
+                println!("\t- {} {}", delta.name, versions(&delta.old_versions));
+            }
+            for delta in &diff.changed {
+                println!(
+                    "\t~ {} {} -> {}",
+                    delta.name,
+                    versions(&delta.old_versions),
+                    versions(&delta.new_versions),
+                );
+            }
+            println!();
+        }
+        return Ok(());
+    }
+
     let mut diff = mirror::diff_snapshots(&config, &snapshot, &other_snapshot)?;
     let sort = |(path, _): &(PathBuf, u64), (other_path, _): &(PathBuf, u64)| path.cmp(other_path);
     diff.added.paths.sort_unstable_by(sort);

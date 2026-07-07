@@ -300,6 +300,28 @@ pub struct Diff {
     pub removed: DiffMember,
 }
 
+/// A single package (binary or source) that differs between two snapshots.
+pub struct PackageDelta {
+    /// Package identity: ``<name>:<arch>`` for binary packages, the plain name for source
+    /// packages.
+    pub name: String,
+    /// Versions in the older snapshot. Empty if the package was added.
+    pub old_versions: Vec<String>,
+    /// Versions in the newer snapshot. Empty if the package was removed.
+    pub new_versions: Vec<String>,
+}
+
+/// Package-level differences between two snapshots, each list sorted by name.
+#[derive(Default)]
+pub struct PackageDiff {
+    /// Packages only present in the newer snapshot.
+    pub added: Vec<PackageDelta>,
+    /// Packages only present in the older snapshot.
+    pub removed: Vec<PackageDelta>,
+    /// Packages present in both snapshots with different versions.
+    pub changed: Vec<PackageDelta>,
+}
+
 const SNAPSHOT_LIST_SCHEMA: Schema =
     ArraySchema::new("Snapshots, oldest first.", &Snapshot::API_SCHEMA).schema();
 
