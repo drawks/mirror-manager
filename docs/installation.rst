@@ -60,7 +60,7 @@ these signatures to verify that all packages are from a trusted source.
 .. tip:: If you install Proxmox Offline Mirror on an existing Proxmox VE, Proxmox Backup Server or
    Proxmox Mail Gateway, the verification key will already be present.
 
-If you install Proxmox Offline Mirror on top of Debian Bookworm, download and install the key with
+If you install Proxmox Offline Mirror on top of Debian 13 (Trixie), download and install the key with
 the following commands:
 
 .. code-block:: console
@@ -114,7 +114,7 @@ Proxmox systems.
 Repository for Debian 13 (Trixie) based releases
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Here are the actual steps for a generic Debian 13 (Bookworm) based system.
+Here are the actual steps for a generic Debian 13 (Trixie) based system.
 
 First edit the file ``/etc/apt/sources.list.d/pbs-client.sources`` and add the following snippet:
 
