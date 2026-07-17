@@ -807,7 +807,7 @@ impl PoolLockGuard<'_> {
                 .is_some_and(|name| name.starts_with(".tmp."))
             {
                 let path = entry.path();
-                println!("Removing stale tempfile {path:?}");
+                eprintln!("Removing stale tempfile {path:?}");
                 unistd::unlink(path)?;
             }
         }
@@ -851,12 +851,12 @@ impl PoolLockGuard<'_> {
 
                 match actual_link_count.cmp(&expected_link_count) {
                     std::cmp::Ordering::Less => {
-                        println!("Something fishy going on with {path:?}");
+                        eprintln!("Something fishy going on with {path:?}");
                         false
                     }
                     std::cmp::Ordering::Equal => {
                         // only checksum files remaining
-                        println!("Removing {path:?}");
+                        eprintln!("Removing {path:?}");
                         true
                     }
                     std::cmp::Ordering::Greater => {
@@ -865,7 +865,7 @@ impl PoolLockGuard<'_> {
                     }
                 }
             } else {
-                println!("Removing orphan: {path:?}");
+                eprintln!("Removing orphan: {path:?}");
                 true
             };
 
