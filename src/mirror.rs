@@ -561,23 +561,32 @@ fn fetch_plain_file(
     checksums: &CheckSums,
     dry_run: bool,
 ) -> Result<FetchResult, Error> {
-    let locked = &config.pool.lock_shared()?;
-    let res = if locked.contains(checksums) {
-        locked
-            .get_contents(checksums, config.verify)
-            .map(|data| FetchResult { data, fetched: 0 })?
-    } else {
-        let fetched = fetch_repo_file(config, url, max_size, Some(checksums))?;
-        locked.add_file(fetched.data_ref(), checksums, config.sync)?;
-        fetched
-    };
+    // Two-phase like the package fetch paths: serve cache hits and link under one short-lived
+    // shared lock, but never hold it across the network fetch, where a slow download would
+    // starve an exclusive locker like GC into its acquisition timeout. The pool is
+    // content-addressed, so fetchers racing for the same file converge on re-add.
+    {
+        let locked = config.pool.lock_shared()?;
+        if locked.contains(checksums) {
+            let data = locked.get_contents(checksums, config.verify)?;
+            if !dry_run {
+                // Ensure it's linked at current path
+                locked.link_file(checksums, file)?;
+            }
+            return Ok(FetchResult { data, fetched: 0 });
+        }
+    }
 
+    let fetched = fetch_repo_file(config, url, max_size, Some(checksums))?;
+
+    let locked = config.pool.lock_shared()?;
+    locked.add_file(fetched.data_ref(), checksums, config.sync)?;
     if !dry_run {
         // Ensure it's linked at current path
         locked.link_file(checksums, file)?;
     }
 
-    Ok(res)
+    Ok(fetched)
 }
 
 /// Initialize a new mirror (by creating the corresponding pool).
