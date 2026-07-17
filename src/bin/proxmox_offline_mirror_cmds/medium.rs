@@ -309,6 +309,7 @@ async fn diff(
                 if verbose {
                     println!("\t\t{path:?}: +-{size}b");
                 }
+                total_size += size;
             }
             println!("\tSum of size differences: +-{total_size}b");
         } else {
