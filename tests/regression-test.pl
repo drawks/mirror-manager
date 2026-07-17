@@ -216,7 +216,7 @@ subtest "snapshot creation" => sub {
     like($out, qr/Rotating temp\. snapshot/, "snapshot created");
 
     $out = pom_ok("mirror snapshot list test-mirror");
-    like($out, qr/1 snapshots/, "snapshot listed");
+    like($out, qr/1 snapshot\b/, "snapshot listed");
     ($snap1) = $out =~ /^- (\S+)/m;
     like($snap1 // '', qr/T/, "snapshot has timestamp format");
 
@@ -329,7 +329,8 @@ subtest "dry run" => sub {
     unlike($out, qr/Rotating temp\. snapshot/, "dry run does not rotate");
 
     $out = pom_ok("mirror snapshot list test-mirror");
-    ($snap_count) = $out =~ /(\d+) snapshots/;
+    # the heading is singular for a single snapshot, so match either form
+    ($snap_count) = $out =~ /(\d+) snapshots?/;
     is($snap_count, 1, "dry run did not create snapshot");
 };
 

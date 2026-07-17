@@ -72,7 +72,7 @@ fn pool_dedup_key(base_dir: &str) -> PathBuf {
         },
     },
  )]
-/// Create a new repository snapshot, fetching required/missing files from original repository.
+/// Create a repository snapshot, downloading any required files missing from the pool.
 async fn create_snapshot(
     config: Option<String>,
     id: String,
@@ -113,8 +113,7 @@ async fn create_snapshot(
         },
     },
  )]
-/// Create a new repository snapshot for each configured mirror, fetching required/missing files
-/// from original repository.
+/// Create a snapshot of each configured mirror, downloading required files missing from the pool.
 async fn create_snapshots(
     config: Option<String>,
     dry_run: bool,
@@ -133,7 +132,7 @@ async fn create_snapshots(
         let subscription = match get_subscription_key(&section_config, &mirror) {
             Ok(opt_key) => opt_key,
             Err(err) => {
-                eprintln!("Skipping mirror '{mirror_id}' - {err})");
+                eprintln!("Skipping mirror '{mirror_id}' - {err}");
                 results.insert(mirror_id, Err(err));
                 continue;
             }
@@ -229,7 +228,9 @@ async fn list_snapshots(
             } else {
                 println!();
             }
-            println!("{mirror} ({} snapshots):", list.len());
+            let count = list.len();
+            let plural = if count == 1 { "" } else { "s" };
+            println!("{mirror} ({count} snapshot{plural}):");
             for snap in &list {
                 println!("- {snap}");
             }
@@ -262,7 +263,7 @@ async fn list_snapshots(
         }
     },
  )]
-/// Remove a single snapshot dir from a mirror. To actually removed the referenced data a garbage collection is required.
+/// Remove a snapshot from a mirror. Its data is only freed by a garbage collection.
 async fn remove_snapshot(
     config: Option<String>,
     id: String,
@@ -297,8 +298,7 @@ async fn remove_snapshot(
         }
     },
  )]
-/// Run Garbage Collection on pool(s). If no `id` is specified, the pools of all configured mirrors
-/// will be GCed.
+/// Run garbage collection on a mirror's pool, or on the pools of all mirrors if no ID is given.
 async fn garbage_collect(
     config: Option<String>,
     id: Option<String>,

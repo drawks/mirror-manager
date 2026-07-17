@@ -113,7 +113,7 @@ fn lock(base: &Path) -> Result<ConfigLockGuard, Error> {
     let lockfile = base.to_path_buf().join(lockfile);
     let lockfile = lockfile
         .to_str()
-        .ok_or_else(|| format_err!("Couldn't convert lockfile path {lockfile:?})"))?;
+        .ok_or_else(|| format_err!("Couldn't convert lockfile path {lockfile:?}"))?;
     config::lock_config(lockfile)
 }
 
@@ -455,7 +455,7 @@ pub fn diff(
     let _lock = lock(medium_base)?;
 
     let state =
-        load_state(medium_base)?.ok_or_else(|| format_err!("Medium not yet initializes."))?;
+        load_state(medium_base)?.ok_or_else(|| format_err!("Medium not yet initialized."))?;
 
     let mirror_state = get_mirror_state(medium, &state);
 

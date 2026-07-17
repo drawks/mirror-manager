@@ -319,7 +319,7 @@ async fn setup(_param: Value) -> Result<(), Error> {
         },
     },
 )]
-/// Configures and offline subscription key
+/// Configures an offline subscription key
 async fn setup_offline_key(
     source: String,
     product: Option<ProductType>,

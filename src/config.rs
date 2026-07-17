@@ -39,10 +39,10 @@ use crate::types::{
 #[derive(Default, Serialize, Deserialize, Updater, Clone, Debug)]
 #[serde(rename_all = "kebab-case")]
 pub struct SkipConfig {
-    /// Sections which should be skipped
+    /// Sections which should be skipped.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skip_sections: Option<Vec<String>>,
-    /// Packages which should be skipped, supports globbing
+    /// Package names to skip. Supports glob patterns.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skip_packages: Option<Vec<String>>,
 }
@@ -132,7 +132,7 @@ pub struct MirrorConfig {
     pub repository: String,
     /// List of architectures that should be mirrored.
     pub architectures: Vec<String>,
-    /// Path to directory containg mirrored repository pool. Can be shared by multiple mirrors.
+    /// Path to directory containing mirrored repository pool. Can be shared by multiple mirrors.
     pub base_dir: String,
     /// Path to public key file for verifying repository integrity.
     pub key_path: String,
@@ -143,7 +143,7 @@ pub struct MirrorConfig {
     /// Use subscription key to access (required for Proxmox Enterprise repositories).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub use_subscription: Option<ProductType>,
-    /// Whether to downgrade download errors to warnings
+    /// Whether to downgrade download errors to warnings.
     #[serde(default)]
     pub ignore_errors: bool,
     /// Skip package files using these criteria
@@ -185,7 +185,7 @@ pub struct MediaConfig {
     pub id: String,
     /// Mountpoint where medium is available on mirroring system.
     pub mountpoint: String,
-    /// List of [MirrorConfig] IDs which should be synced to medium.
+    /// IDs of the mirrors to sync to the medium.
     pub mirrors: Vec<String>,
     /// Whether to verify existing files or assume they are valid (IO-intensive).
     pub verify: bool,
