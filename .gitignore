@@ -2,6 +2,7 @@
 /*.changes
 /*.deb
 /*.tar.*
+/docs/command-output-schemas.rst
 /docs/*/synopsis.rst
 /docs/_ext/__pycache__
 /docs/config/*/config.rst

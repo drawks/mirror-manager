@@ -3,6 +3,7 @@ include ../defines.mk
 GENERATED_SYNOPSIS := \
 	proxmox-offline-mirror/synopsis.rst \
 	proxmox-offline-mirror-helper/synopsis.rst \
+	command-output-schemas.rst \
 	config/mirror/config.rst
 
 MAN1_PAGES := \
@@ -38,6 +39,9 @@ all: $(MAN1_PAGES) $(MAN5_PAGES)
 
 config/%/config.rst: $(COMPILEDIR)/docgen
 	$(COMPILEDIR)/docgen $*.cfg >$@
+
+command-output-schemas.rst: $(COMPILEDIR)/docgen
+	$(COMPILEDIR)/docgen output-schemas.rst >$@
 
 %/synopsis.rst: $(COMPILEDIR)/%
 	$< printdoc > $@

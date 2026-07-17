@@ -360,8 +360,7 @@ version in the newer snapshot is reported as changed, showing both versions.
 
 Both diff variants support ``--output-format json`` for use in scripts. The same option is available
 for ``mirror snapshot list``, ``remove``, ``prune``, ``prune-all``, ``mirror gc``, and
-``mirror verify``. Diagnostics and progress go to stderr, so the document on stdout can be piped
-straight into tools like ``jq``.
+``mirror verify``. See :ref:`command_output` for the output formats.
 
 Space Management
 ----------------

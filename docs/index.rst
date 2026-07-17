@@ -35,6 +35,7 @@ in the section entitled "GNU Free Documentation License".
    :caption: Appendix
 
    command-syntax.rst
+   command-output.rst
    configuration-files.rst
    GFDL.rst
 
