@@ -358,6 +358,9 @@ that were added or removed, or whose versions changed:
 Binary packages are reported as ``<name>:<architecture>``; a package that appears with a different
 version in the newer snapshot is reported as changed, showing both versions.
 
+Both diff variants, as well as ``mirror snapshot remove`` and ``mirror gc``, support
+``--output-format json`` for use in scripts.
+
 Space Management
 ----------------
 

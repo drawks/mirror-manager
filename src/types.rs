@@ -300,7 +300,27 @@ pub struct Diff {
     pub removed: DiffMember,
 }
 
+const OLD_VERSION_LIST_SCHEMA: Schema = ArraySchema::new(
+    "Versions in the older snapshot. Empty if the package was added.",
+    &StringSchema::new("Package version.").schema(),
+)
+.schema();
+
+const NEW_VERSION_LIST_SCHEMA: Schema = ArraySchema::new(
+    "Versions in the newer snapshot. Empty if the package was removed.",
+    &StringSchema::new("Package version.").schema(),
+)
+.schema();
+
 /// A single package (binary or source) that differs between two snapshots.
+#[api(
+    properties: {
+        "old-versions": { schema: OLD_VERSION_LIST_SCHEMA },
+        "new-versions": { schema: NEW_VERSION_LIST_SCHEMA },
+    }
+)]
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub struct PackageDelta {
     /// Package identity: ``<name>:<arch>`` for binary packages, the plain name for source
     /// packages.
@@ -311,8 +331,33 @@ pub struct PackageDelta {
     pub new_versions: Vec<String>,
 }
 
+const ADDED_PACKAGE_LIST_SCHEMA: Schema = ArraySchema::new(
+    "Packages only present in the newer snapshot, sorted by name.",
+    &PackageDelta::API_SCHEMA,
+)
+.schema();
+
+const REMOVED_PACKAGE_LIST_SCHEMA: Schema = ArraySchema::new(
+    "Packages only present in the older snapshot, sorted by name.",
+    &PackageDelta::API_SCHEMA,
+)
+.schema();
+
+const CHANGED_PACKAGE_LIST_SCHEMA: Schema = ArraySchema::new(
+    "Packages present in both snapshots with different versions, sorted by name.",
+    &PackageDelta::API_SCHEMA,
+)
+.schema();
+
 /// Package-level differences between two snapshots, each list sorted by name.
-#[derive(Default)]
+#[api(
+    properties: {
+        added: { schema: ADDED_PACKAGE_LIST_SCHEMA },
+        removed: { schema: REMOVED_PACKAGE_LIST_SCHEMA },
+        changed: { schema: CHANGED_PACKAGE_LIST_SCHEMA },
+    }
+)]
+#[derive(Default, Serialize)]
 pub struct PackageDiff {
     /// Packages only present in the newer snapshot.
     pub added: Vec<PackageDelta>,
@@ -320,6 +365,181 @@ pub struct PackageDiff {
     pub removed: Vec<PackageDelta>,
     /// Packages present in both snapshots with different versions.
     pub changed: Vec<PackageDelta>,
+}
+
+/// Package-level differences between two snapshots, by package kind.
+#[api(
+    properties: {
+        binary: { type: PackageDiff },
+        source: { type: PackageDiff },
+    }
+)]
+#[derive(Serialize)]
+pub struct SnapshotPackageDiff {
+    /// Differences of the binary packages.
+    pub binary: PackageDiff,
+    /// Differences of the source packages.
+    pub source: PackageDiff,
+}
+
+/// A stored file present in only one of two snapshots.
+#[api]
+#[derive(Serialize)]
+pub struct SnapshotFileEntry {
+    /// Path relative to the snapshot directory.
+    pub path: String,
+    /// File size in bytes.
+    pub size: u64,
+}
+
+/// A stored file present in both snapshots, but with differing content.
+///
+/// Only the size difference is reported: the diff compares stored files by inode, so a changed
+/// file of the same size, like a re-signed ``Release`` file, reports a difference of zero.
+#[api]
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct SnapshotChangedFileEntry {
+    /// Path relative to the snapshot directory.
+    pub path: String,
+    /// Absolute difference between the two file sizes, in bytes.
+    pub size_difference: u64,
+}
+
+const ADDED_FILE_LIST_SCHEMA: Schema = ArraySchema::new(
+    "Files only present in the newer snapshot, sorted by path.",
+    &SnapshotFileEntry::API_SCHEMA,
+)
+.schema();
+
+const REMOVED_FILE_LIST_SCHEMA: Schema = ArraySchema::new(
+    "Files only present in the older snapshot, sorted by path.",
+    &SnapshotFileEntry::API_SCHEMA,
+)
+.schema();
+
+const SNAPSHOT_CHANGED_FILE_LIST_SCHEMA: Schema = ArraySchema::new(
+    "Files in both snapshots whose content differs, sorted by path.",
+    &SnapshotChangedFileEntry::API_SCHEMA,
+)
+.schema();
+
+/// File-level differences between two snapshots.
+#[api(
+    properties: {
+        added: { schema: ADDED_FILE_LIST_SCHEMA },
+        removed: { schema: REMOVED_FILE_LIST_SCHEMA },
+        changed: { schema: SNAPSHOT_CHANGED_FILE_LIST_SCHEMA },
+    }
+)]
+#[derive(Serialize)]
+pub struct SnapshotFileDiff {
+    /// Files only present in the newer snapshot.
+    pub added: Vec<SnapshotFileEntry>,
+    /// Files only present in the older snapshot.
+    pub removed: Vec<SnapshotFileEntry>,
+    /// Files present in both snapshots with differing content.
+    pub changed: Vec<SnapshotChangedFileEntry>,
+}
+
+const REMOVED_NAMES_SCHEMA: Schema = ArraySchema::new(
+    "Snapshot names (pinned symlinks) removed together with their target snapshot.",
+    &SNAPSHOT_NAME_SCHEMA,
+)
+.schema();
+
+fn is_false(b: &bool) -> bool {
+    !b
+}
+
+const CLEANUP_ERRORS_SCHEMA: Schema = ArraySchema::new(
+    "Cleanup errors for a removed snapshot, such as failures to update the latest symlink. \
+     Omitted if cleanup succeeded.",
+    &StringSchema::new("Error message.").schema(),
+)
+.schema();
+
+const LATEST_SYMLINK_TARGET_SCHEMA: Schema =
+    StringSchema::new("New target of the latest symlink, if the removal moved it.")
+        .format(&ApiStringFormat::Pattern(&SNAPSHOT_REGEX))
+        .schema();
+
+/// Summary of a snapshot removal.
+#[api(
+    properties: {
+        snapshot: { type: Snapshot },
+        "removed-names": { schema: REMOVED_NAMES_SCHEMA },
+        "latest-symlink": {
+            schema: LATEST_SYMLINK_TARGET_SCHEMA,
+            optional: true,
+        },
+        "latest-symlink-removed": {
+            type: bool,
+            optional: true,
+            default: false,
+            description: "Whether the latest symlink was removed because no older snapshot \
+                remains.",
+        },
+        "cleanup-errors": {
+            schema: CLEANUP_ERRORS_SCHEMA,
+            optional: true,
+        },
+    }
+)]
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct SnapshotRemovalSummary {
+    /// The removed snapshot.
+    pub snapshot: Snapshot,
+    /// Snapshot names (pinned symlinks) removed together with the snapshot.
+    pub removed_names: Vec<String>,
+    /// New target of the latest symlink, if the removal moved it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_symlink: Option<Snapshot>,
+    /// Whether the latest symlink was removed because no older snapshot remains.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub latest_symlink_removed: bool,
+    /// Cleanup steps that failed although the snapshot directory was removed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cleanup_errors: Vec<String>,
+}
+
+/// Garbage collection summary of one mirror's pool.
+#[api]
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct MirrorGcSummary {
+    /// Mirror name.
+    pub id: String,
+    /// Number of removed pool files.
+    pub removed_files: u64,
+    /// Total size of the removed pool files in bytes.
+    pub removed_bytes: u64,
+}
+
+const MIRROR_GC_LIST_SCHEMA: Schema = ArraySchema::new(
+    "Per-mirror summaries; a pool shared by multiple mirrors is collected and listed once.",
+    &MirrorGcSummary::API_SCHEMA,
+)
+.schema();
+
+/// Garbage collection summary.
+#[api(
+    properties: {
+        mirrors: { schema: MIRROR_GC_LIST_SCHEMA },
+    }
+)]
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct GcSummary {
+    /// Per-mirror garbage collection summaries.
+    pub mirrors: Vec<MirrorGcSummary>,
+    /// Total number of removed pool files.
+    pub removed_files: u64,
+    /// Total size of the removed pool files in bytes.
+    pub removed_bytes: u64,
+    /// Number of pools whose garbage collection failed.
+    pub errors: u64,
 }
 
 const SNAPSHOT_LIST_SCHEMA: Schema =

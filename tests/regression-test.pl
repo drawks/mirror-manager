@@ -16,6 +16,7 @@ use File::Path qw(make_path);
 use POSIX ();
 use Time::HiRes ();
 use File::Temp qw(tempdir);
+use JSON ();
 use Test::More;
 
 use PVE::Tools qw(run_command);
@@ -70,6 +71,21 @@ sub pom($args, %opts) {
 sub pom_ok($args) {
     my (undef, $out) = pom($args);
     return $out;
+}
+
+# Run a command with --output-format json and return the decoded stdout. Unlike pom(), stderr is
+# not merged in, as diagnostics would corrupt the JSON document. Pass noerr => 1 for commands
+# that report a problem through their exit status but still have to emit a usable document.
+sub pom_json($args, %opts) {
+    my $out = '';
+    run_command(
+        pom_cmd("$args --output-format json"),
+        outfunc => sub($line) { $out .= "$line\n" },
+        errfunc => sub($line) { note("stderr: $line") },
+        noerr => $opts{noerr},
+        timeout => 120,
+    );
+    return JSON::decode_json($out);
 }
 
 # Assert a command fails. Optionally pin WHY: a bare exit-code check also passes when the
@@ -450,6 +466,13 @@ subtest "snapshot diff" => sub {
     like($out, qr/added 0 file/, "no files added between identical snapshots");
     like($out, qr/removed 0 file/, "no files removed between identical snapshots");
     like($out, qr/ 0 file\(s\) diff/, "no files changed between identical snapshots");
+
+    my $data = pom_json("mirror snapshot diff test-mirror '$snap1' '$snap2'");
+    is_deeply(
+        $data,
+        { added => [], removed => [], changed => [] },
+        "JSON diff of identical snapshots is empty",
+    );
 };
 
 subtest "snapshot diff --packages" => sub {
@@ -483,6 +506,50 @@ subtest "snapshot diff --packages" => sub {
         qr/~ test-bar:amd64 2\.0-1 -> 2\.1-1/,
         "bumped package listed as changed",
     );
+
+    my $data = pom_json("mirror snapshot diff test-mirror '$snap1' '$snap_pkg' --packages");
+    is_deeply(
+        $data->{binary}{added},
+        [{ 'name' => 'test-baz:amd64', 'old-versions' => [], 'new-versions' => ['1.0-1'] }],
+        "JSON diff lists added binary package",
+    );
+    is_deeply(
+        $data->{binary}{changed},
+        [{ 'name' => 'test-bar:amd64', 'old-versions' => ['2.0-1'], 'new-versions' => ['2.1-1'] }],
+        "JSON diff lists changed binary package",
+    );
+    is_deeply($data->{source}{added}, [], "JSON diff lists no source changes");
+
+    # The file-level diff of the same pair is checked here rather than in the "snapshot diff"
+    # subtest because that one compares two identical snapshots. Changed entries report the
+    # size *difference*, which is zero whenever content changed at constant size, so they must
+    # not be labelled as a file size.
+    $data = pom_json("mirror snapshot diff test-mirror '$snap1' '$snap_pkg'");
+
+    # the added/removed lists must actually be populated - the earlier checks all compare two
+    # identical snapshots, so an implementation that never fills them would pass those
+    my @added = sort map { $_->{path} } $data->{added}->@*;
+    my @removed = sort map { $_->{path} } $data->{removed}->@*;
+    ok((grep { m{/test-baz_1\.0-1_amd64\.deb$} } @added), "new package file listed as added");
+    ok(
+        (grep { m{/test-bar_2\.1-1_amd64\.deb$} } @added),
+        "new version of an existing package listed as added",
+    );
+    ok(
+        (grep { m{/test-bar_2\.0-1_amd64\.deb$} } @removed),
+        "superseded package file listed as removed",
+    );
+    ok($data->{added}[0]{size} > 0, "added file entries report a real size");
+
+    # changed entries carry the absolute size DIFFERENCE, not a size; assert the value against
+    # the two files on disk rather than merely that the key exists
+    my %changed = map { $_->{path} => $_->{'size-difference'} } $data->{changed}->@*;
+    my $idx = 'dists/testing/main/binary-amd64/Packages';
+    my $old_size = -s "$mirror_dir/$snap1/$idx";
+    my $new_size = -s "$mirror_dir/$snap_pkg/$idx";
+    is($changed{$idx}, abs($new_size - $old_size),
+        "changed entry reports the absolute size difference");
+    ok(!exists $data->{changed}[0]{size}, "changed file entries carry no bare file size");
 
     # some repository build tools ship only compressed indices; simulate that by dropping the
     # plain index from the new snapshot and check the diff falls back to Packages.gz
@@ -527,7 +594,8 @@ subtest "snapshot diff --packages" => sub {
 
     # drop the extra snapshot again so later snapshot-count assertions are unaffected; it is the
     # newest, so this also exercises re-pointing the latest symlink on removal
-    pom_ok("mirror snapshot remove test-mirror '$snap_pkg'");
+    $data = pom_json("mirror snapshot remove test-mirror '$snap_pkg'");
+    is($data->{'latest-symlink'}, $snap3, "JSON removal reports re-pointed latest symlink");
     is(
         readlink("$mirror_dir/last") // 'MISSING',
         $snap3,
@@ -536,7 +604,10 @@ subtest "snapshot diff --packages" => sub {
 };
 
 subtest "snapshot removal" => sub {
-    pom_ok("mirror snapshot remove test-mirror '$snap2'");
+    my $data = pom_json("mirror snapshot remove test-mirror '$snap2'");
+    is_deeply($data->{'removed-names'}, ['latest-good'], "JSON removal reports cleaned-up name");
+    ok(!exists $data->{'latest-symlink'}, "latest symlink untouched, not reported");
+    ok(!exists $data->{'cleanup-errors'}, "a clean removal lists no cleanup errors");
     ok(!-l "$mirror_dir/latest-good", "named symlink cleaned up on remove");
 
     $out = pom_ok("mirror snapshot list test-mirror");
@@ -544,6 +615,12 @@ subtest "snapshot removal" => sub {
 
     my $last_target = readlink("$mirror_dir/last") // 'MISSING';
     is($last_target, $snap3, "latest symlink untouched when removing a non-latest snapshot");
+
+    pom_fails(
+        "mirror snapshot remove test-mirror '2000-01-01T00:00:00Z'",
+        "removing a snapshot that does not exist fails",
+        qr/snapshot '2000-01-01T00:00:00Z' does not exist/,
+    );
 };
 
 subtest "verify pool" => sub {
@@ -626,6 +703,26 @@ subtest "garbage collection" => sub {
     $out = pom_ok("mirror gc test-mirror");
     like($out, qr/Removing/, "gc reports removing the orphan");
     ok(!-e $orphan, "gc collected the orphaned pool file");
+
+    # everything was just collected, so a JSON-mode rerun must report a clean no-op
+    my $data = pom_json("mirror gc test-mirror");
+    is($data->{'removed-files'}, 0, "JSON gc reports zero removed files");
+    is($data->{'removed-bytes'}, 0, "JSON gc reports zero removed bytes");
+    is($data->{errors}, 0, "JSON gc reports zero errors");
+    is($data->{mirrors}[0]{id}, 'test-mirror', "JSON gc has per-mirror entry");
+
+    # A GC that actually removes something must keep its per-file log off stdout, or the JSON
+    # document is unparseable. pom_json reads stdout only, so it fails outright on a leak.
+    my $link_orphan = "$mirror_dir/orphan-link";
+    open($fh, '>', "$base/.pool/sha256/" . ("1" x 64)) or die "open orphan: $!\n";
+    print {$fh} "orphan payload";
+    close($fh);
+    link("$base/.pool/sha256/" . ("1" x 64), $link_orphan) or die "link orphan: $!\n";
+    unlink("$base/.pool/sha256/" . ("1" x 64)) or die "unlink orphan: $!\n";
+
+    $data = pom_json("mirror gc test-mirror");
+    is($data->{'removed-files'}, 1, "JSON gc stays parseable while reporting a removal");
+    ok(!-e $link_orphan, "gc collected the orphaned link");
 
     # A scheduled collection over all mirrors has to fail when one pool could not be collected,
     # or nobody ever learns about it. A pool file whose name is the right length but not hex
@@ -1455,6 +1552,42 @@ subtest "prune keeps what the latest symlink serves" => sub {
     like($out, qr/^keep:\s+\Q$s2\E \(latest-symlink\)$/m, "an absolute target is protected too");
 
     pom_ok("config mirror remove --id prune-latest --remove-data true");
+};
+
+subtest "removal reports what it could not clean up" => sub {
+    # Once the snapshot directory is gone, a failing cleanup step must not be reported as a
+    # failed removal: the caller has to learn that the snapshot is gone and what was left
+    # behind. A directory named like a snapshot with an impossible date makes the snapshot
+    # listing fail, which the latest-symlink fixup runs into before the directory goes.
+    my $cbase = "$testdir/cleanup";
+    pom_ok("config mirror add"
+        . " --id cleanup-mirror"
+        . " --repository '$repo'"
+        . " --key-path '$key'"
+        . " --architectures amd64"
+        . " --base-dir '$cbase'"
+        . " --verify-mode size"
+        . " --sync false");
+    my $cdir = "$cbase/cleanup-mirror";
+    my ($older, $newer) = ('2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z');
+    make_path("$cdir/$older", "$cdir/$newer", "$cdir/2026-99-99T99:99:99Z");
+    symlink($newer, "$cdir/last") or die "symlink: $!\n";
+
+    $out = pom_fails(
+        "mirror snapshot remove cleanup-mirror $newer",
+        "a failed cleanup step fails the command",
+        qr/removed snapshot \Q$newer\E, but 1 cleanup step\(s\) failed/,
+    );
+    like($out, qr/failed to adjust 'last' symlink/, "the failed step is named");
+    ok(!-d "$cdir/$newer", "the snapshot directory is gone regardless");
+
+    make_path("$cdir/$newer");
+    my $data = pom_json("mirror snapshot remove cleanup-mirror $newer", noerr => 1);
+    is($data->{snapshot}, $newer, "the document names the removed snapshot");
+    like($data->{'cleanup-errors'}[0], qr/adjust 'last'/, "and lists the failed step");
+    ok(!exists $data->{'latest-symlink'}, "without claiming a new symlink target");
+
+    pom_ok("config mirror remove --id cleanup-mirror --remove-data true");
 };
 
 subtest "removal decides from the configuration read under the lock" => sub {

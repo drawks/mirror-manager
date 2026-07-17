@@ -19,8 +19,10 @@ use proxmox_offline_mirror::mirror::MirrorAccess;
 use proxmox_offline_mirror::prune;
 use proxmox_offline_mirror::snapshot_name;
 use proxmox_offline_mirror::types::{
-    LatestSymlinkEntry, MIRROR_ID_SCHEMA, MirrorSnapshotList, PruneOptions, SNAPSHOT_NAME_SCHEMA,
-    Snapshot, SnapshotListSummary, SnapshotNameEntry, VerifyMode,
+    GcSummary, LatestSymlinkEntry, MIRROR_ID_SCHEMA, MirrorGcSummary, MirrorSnapshotList,
+    PruneOptions, SNAPSHOT_NAME_SCHEMA, Snapshot, SnapshotChangedFileEntry, SnapshotFileDiff,
+    SnapshotFileEntry, SnapshotListSummary, SnapshotNameEntry, SnapshotPackageDiff,
+    SnapshotRemovalSummary, VerifyMode,
 };
 
 use super::get_config_path;
@@ -367,13 +369,46 @@ async fn list_snapshots(id: Option<String>, param: Value) -> Result<(), Error> {
             },
         }
     },
+    returns: {
+        type: SnapshotRemovalSummary,
+    },
  )]
 /// Remove a snapshot from a mirror. Its data is only freed by a garbage collection.
-async fn remove_snapshot(id: String, snapshot: Snapshot, _param: Value) -> Result<(), Error> {
+async fn remove_snapshot(id: String, snapshot: Snapshot, param: Value) -> Result<(), Error> {
+    let output_format = get_output_format(&param);
     let config_path = get_config_path();
 
     let mirror = mirror::lock_mirror(&config_path, &id)?;
-    mirror::remove_snapshot(&mirror, &snapshot)?;
+    let info = mirror::remove_snapshot(&mirror, &snapshot)?;
+
+    let cleanup_errors = info.cleanup_errors();
+    if output_format == "text" {
+        info.print();
+    } else {
+        let (latest_symlink, latest_symlink_removed) = match info.latest_symlink {
+            snapshot_name::LatestSymlinkFixup::Untouched
+            | snapshot_name::LatestSymlinkFixup::Failed { .. } => (None, false),
+            snapshot_name::LatestSymlinkFixup::Updated { target, .. } => (Some(target), false),
+            snapshot_name::LatestSymlinkFixup::Removed { .. } => (None, true),
+        };
+        let summary = SnapshotRemovalSummary {
+            snapshot,
+            removed_names: info.removed_names,
+            latest_symlink,
+            latest_symlink_removed,
+            cleanup_errors: cleanup_errors.clone(),
+        };
+        format_and_print_result(&serde_json::to_value(&summary)?, &output_format);
+    }
+
+    // Report first, fail afterwards: the snapshot is gone either way, the caller has to learn
+    // what was left behind.
+    if !cleanup_errors.is_empty() {
+        bail!(
+            "removed snapshot {snapshot}, but {} cleanup step(s) failed",
+            cleanup_errors.len()
+        );
+    }
 
     Ok(())
 }
@@ -391,17 +426,25 @@ async fn remove_snapshot(id: String, snapshot: Snapshot, _param: Value) -> Resul
             },
         }
     },
+    returns: {
+        type: GcSummary,
+    },
  )]
 /// Run garbage collection on a mirror's pool, or on the pools of all mirrors if no ID is given.
-async fn garbage_collect(id: Option<String>, _param: Value) -> Result<(), Error> {
+async fn garbage_collect(id: Option<String>, param: Value) -> Result<(), Error> {
+    let output_format = get_output_format(&param);
+    let text = output_format == "text";
     let config = get_config_path();
 
     let (config, _digest) = proxmox_offline_mirror::config::config(&config)?;
 
-    let mut error_count = 0;
+    let mut per_mirror = Vec::new();
+    let mut error_count = 0u64;
     let (count, size) = if let Some(id) = id {
         let config: MirrorConfig = config.lookup("mirror", &id)?;
-        mirror::gc(&config)?
+        let res = mirror::gc(&config)?;
+        per_mirror.push((id, res));
+        res
     } else {
         let mut total_count = 0;
         let mut total_size = 0;
@@ -411,11 +454,14 @@ async fn garbage_collect(id: Option<String>, _param: Value) -> Result<(), Error>
             if base_dirs.insert(pool_dedup_key(&mirror_config.base_dir)) {
                 match mirror::gc(&mirror_config) {
                     Ok((count, size)) => {
-                        println!(
-                            "{}: removed {count} files totalling {}",
-                            mirror_config.id,
-                            HumanByte::from(size),
-                        );
+                        if text {
+                            println!(
+                                "{}: removed {count} files totalling {}",
+                                mirror_config.id,
+                                HumanByte::from(size),
+                            );
+                        }
+                        per_mirror.push((mirror_config.id.clone(), (count, size)));
                         total_count += count;
                         total_size += size;
                     }
@@ -424,13 +470,15 @@ async fn garbage_collect(id: Option<String>, _param: Value) -> Result<(), Error>
                         eprintln!("{}: failed to run GC - {err}", mirror_config.id);
                     }
                 }
-            } else {
+            } else if text {
                 println!(
                     "{}: base dir '{}' already GCed",
                     mirror_config.id, mirror_config.base_dir
                 );
             }
-            println!();
+            if text {
+                println!();
+            }
         }
         if error_count > 0 {
             eprintln!("Encountered {error_count} errors, please check log.");
@@ -438,11 +486,28 @@ async fn garbage_collect(id: Option<String>, _param: Value) -> Result<(), Error>
         (total_count, total_size)
     };
 
-    println!(
-        "Removed {} files totalling {}",
-        count,
-        HumanByte::from(size)
-    );
+    if text {
+        println!(
+            "Removed {} files totalling {}",
+            count,
+            HumanByte::from(size)
+        );
+    } else {
+        let summary = GcSummary {
+            mirrors: per_mirror
+                .into_iter()
+                .map(|(id, (count, size))| MirrorGcSummary {
+                    id,
+                    removed_files: count as u64,
+                    removed_bytes: size,
+                })
+                .collect(),
+            removed_files: count as u64,
+            removed_bytes: size,
+            errors: error_count,
+        };
+        format_and_print_result(&serde_json::to_value(&summary)?, &output_format);
+    }
 
     // Report first, fail afterwards: a scheduled run has to notice a pool it could not collect.
     if error_count > 0 {
@@ -483,16 +548,25 @@ async fn diff_snapshots(
     snapshot: Snapshot,
     other_snapshot: Snapshot,
     packages: bool,
-    _param: Value,
+    param: Value,
 ) -> Result<(), Error> {
+    let output_format = get_output_format(&param);
+    let text = output_format == "text";
     let config = get_config_path();
 
     let (config, _digest) = proxmox_offline_mirror::config::config(&config)?;
     let config: MirrorConfig = config.lookup("mirror", &id)?;
 
     if packages {
-        for (kind, source) in [("Binary", false), ("Source", true)] {
-            let diff = mirror::diff_snapshot_packages(&config, &snapshot, &other_snapshot, source)?;
+        let diff = SnapshotPackageDiff {
+            binary: mirror::diff_snapshot_packages(&config, &snapshot, &other_snapshot, false)?,
+            source: mirror::diff_snapshot_packages(&config, &snapshot, &other_snapshot, true)?,
+        };
+        if !text {
+            format_and_print_result(&serde_json::to_value(&diff)?, &output_format);
+            return Ok(());
+        }
+        for (kind, diff) in [("Binary", &diff.binary), ("Source", &diff.source)] {
             println!(
                 "{kind} packages: {} added, {} removed, {} changed",
                 diff.added.len(),
@@ -524,6 +598,35 @@ async fn diff_snapshots(
     diff.added.paths.sort_unstable_by(sort);
     diff.changed.paths.sort_unstable_by(sort);
     diff.removed.paths.sort_unstable_by(sort);
+
+    if !text {
+        let files = |member: &proxmox_offline_mirror::types::DiffMember| -> Vec<SnapshotFileEntry> {
+            member
+                .paths
+                .iter()
+                .map(|(path, size)| SnapshotFileEntry {
+                    path: path.to_string_lossy().into_owned(),
+                    size: *size,
+                })
+                .collect()
+        };
+        let changed_files = diff
+            .changed
+            .paths
+            .iter()
+            .map(|(path, size_difference)| SnapshotChangedFileEntry {
+                path: path.to_string_lossy().into_owned(),
+                size_difference: *size_difference,
+            })
+            .collect();
+        let res = SnapshotFileDiff {
+            added: files(&diff.added),
+            removed: files(&diff.removed),
+            changed: changed_files,
+        };
+        format_and_print_result(&serde_json::to_value(&res)?, &output_format);
+        return Ok(());
+    }
 
     println!("{other_snapshot} added {} file(s)", diff.added.paths.len());
     for (path, size) in diff.added.paths {

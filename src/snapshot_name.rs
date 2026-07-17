@@ -187,44 +187,76 @@ pub(crate) fn create_named_symlink(dir: &Path, name: &str, target: &str) -> Resu
     })
 }
 
+/// How the latest-snapshot symlink was adjusted when a snapshot was removed.
+pub enum LatestSymlinkFixup {
+    /// The symlink did not point at the removed snapshot, or none is maintained.
+    Untouched,
+    /// Re-pointed to the newest snapshot older than the removed one.
+    Updated { name: String, target: Snapshot },
+    /// Removed, as no older snapshot remains for it.
+    Removed { name: String },
+    /// Pointed at the removed snapshot, but could not be adjusted. It dangles until the next
+    /// snapshot creation puts it right.
+    Failed { name: String, error: String },
+}
+
 /// Before removing snapshot `removed`, re-point the "latest" symlink if it serves that snapshot,
 /// to the newest snapshot older than it, or remove the symlink if there is none.
 ///
 /// Called before the snapshot directory goes, so the stable path never serves a tree that is
 /// being deleted. A newer snapshot is passed over: it exists only if it was created without
 /// updating the symlink, which keeps it off the stable path on purpose.
+///
+/// Reports a failure as [`LatestSymlinkFixup::Failed`] rather than as an error: the removal goes
+/// ahead regardless, and the caller has to be able to report both.
 pub(crate) fn fixup_latest_symlink_for_removal(
     config: &MirrorConfig,
     removed: &Snapshot,
-) -> Result<(), Error> {
+) -> LatestSymlinkFixup {
     let symlink_name = match config.get_latest_symlink_name() {
         Some(name) => name,
-        None => return Ok(()),
+        None => return LatestSymlinkFixup::Untouched,
     };
+    match fixup_latest_symlink(config, symlink_name, removed) {
+        Ok(fixup) => fixup,
+        Err(err) => LatestSymlinkFixup::Failed {
+            name: symlink_name.to_string(),
+            error: err.to_string(),
+        },
+    }
+}
 
+fn fixup_latest_symlink(
+    config: &MirrorConfig,
+    symlink_name: &str,
+    removed: &Snapshot,
+) -> Result<LatestSymlinkFixup, Error> {
     let dir = mirror_dir(config);
     let symlink_path = dir.join(symlink_name);
 
     // Only act if the path is a symlink that currently points to the removed snapshot, in
     // whatever form a hand-made one uses. A regular file there is not ours to replace.
     if latest_symlink_snapshot(config, symlink_name)? != Some(*removed) {
-        return Ok(());
+        return Ok(LatestSymlinkFixup::Untouched);
     }
 
     let snapshots = list_snapshots(config)?;
     match snapshots.iter().rev().find(|snapshot| *snapshot < removed) {
         Some(latest) => {
             atomic_update_symlink(&dir, symlink_name, &latest.to_string())?;
-            println!("Updated '{symlink_name}' symlink -> {latest}");
+            Ok(LatestSymlinkFixup::Updated {
+                name: symlink_name.to_string(),
+                target: *latest,
+            })
         }
         None => {
             std::fs::remove_file(&symlink_path)
                 .map_err(|err| format_err!("Failed to remove '{symlink_name}' symlink - {err}"))?;
-            println!("Removed '{symlink_name}' symlink (no older snapshot remaining)");
+            Ok(LatestSymlinkFixup::Removed {
+                name: symlink_name.to_string(),
+            })
         }
     }
-
-    Ok(())
 }
 
 /// List named snapshots (symlinks pointing to timestamp directories) in the mirror directory.

@@ -20,7 +20,7 @@ use crate::config::{MirrorConfig, SkipConfig, SubscriptionKey, WeakCryptoConfig}
 use crate::helpers::http;
 use crate::pool::{Pool, PoolLockGuard, verify_all_checksums};
 use crate::snapshot_name::{
-    atomic_update_symlink, create_named_symlink, ensure_path_usable_as_symlink,
+    LatestSymlinkFixup, atomic_update_symlink, create_named_symlink, ensure_path_usable_as_symlink,
     fixup_latest_symlink_for_removal, list_snapshot_names, validate_symlink_name,
 };
 use crate::types::VerifyMode;
@@ -202,6 +202,56 @@ fn restore_link_dir(config: &MirrorConfig) -> Result<(), Error> {
             .map_err(|err| format_err!("Failed to recreate link directory {link_dir:?} - {err}"))?;
     }
     Ok(())
+}
+
+/// Outcome of a snapshot removal, for callers reporting to the user.
+///
+/// The snapshot directory is gone once this exists. Moving its names and the latest symlink off
+/// it beforehand can fail without stopping the removal. Such failures are reported here instead
+/// of as an error, so that a caller removing several snapshots can tell a snapshot that is still
+/// there from one that is gone but left a symlink behind.
+pub struct SnapshotRemovalInfo {
+    /// Snapshot names (pinned symlinks) removed along with their target.
+    pub removed_names: Vec<String>,
+    /// Names pointing at the removed snapshot that could not be removed, with the reason. They
+    /// dangle now, `mirror snapshot unname` cleans them up.
+    pub failed_names: Vec<(String, String)>,
+    /// What happened to the auto-maintained latest symlink.
+    pub latest_symlink: LatestSymlinkFixup,
+}
+
+impl SnapshotRemovalInfo {
+    /// Cleanup steps that failed after the snapshot directory was already removed.
+    pub fn cleanup_errors(&self) -> Vec<String> {
+        let mut errors: Vec<String> = self
+            .failed_names
+            .iter()
+            .map(|(name, err)| format!("failed to remove snapshot name '{name}' - {err}"))
+            .collect();
+        if let LatestSymlinkFixup::Failed { name, error } = &self.latest_symlink {
+            errors.push(format!("failed to adjust '{name}' symlink - {error}"));
+        }
+        errors
+    }
+
+    /// Report the outcome in the interactive text format, cleanup failures on stderr.
+    pub fn print(&self) {
+        for name in &self.removed_names {
+            println!("Removed snapshot name '{name}' (target removed)");
+        }
+        match &self.latest_symlink {
+            LatestSymlinkFixup::Untouched | LatestSymlinkFixup::Failed { .. } => {}
+            LatestSymlinkFixup::Updated { name, target } => {
+                println!("Updated '{name}' symlink -> {target}");
+            }
+            LatestSymlinkFixup::Removed { name } => {
+                println!("Removed '{name}' symlink (no older snapshot remaining)");
+            }
+        }
+        for err in self.cleanup_errors() {
+            eprintln!("{err}");
+        }
+    }
 }
 
 /// `MirrorConfig`, but some fields converted/parsed into usable types.
@@ -1818,32 +1868,55 @@ pub fn create_snapshot(
 
 /// Remove a snapshot by removing the corresponding snapshot directory. To actually free up space,
 /// a garbage collection needs to be run afterwards.
-pub fn remove_snapshot(mirror: &LockedMirror, snapshot: &Snapshot) -> Result<(), Error> {
+///
+/// The names and the latest symlink pointing at the snapshot are moved off it first, so that
+/// neither serves a tree that is being deleted. Failing to adjust one of them does not stop the
+/// removal, it is reported in the returned info. An error means the snapshot directory is still
+/// there, possibly partially removed.
+pub fn remove_snapshot(
+    mirror: &LockedMirror,
+    snapshot: &Snapshot,
+) -> Result<SnapshotRemovalInfo, Error> {
     let pool: Pool = pool(mirror)?;
     let path = pool.get_path(Path::new(&snapshot.to_string()))?;
 
-    // Exclusive, so that a diff, which reads snapshots under the pool lock, cannot read this one
-    // while it goes.
+    // Exclusive, so that a diff, which reads snapshots under the shared lock, cannot read this
+    // one while it goes.
     let locked = pool.lock()?;
 
-    // Move the names and the latest symlink off the snapshot first, so that neither serves a
-    // tree that is being deleted. The names are listed under the lock, so that one assigned
-    // before the lock was taken is not missed.
+    if !path.is_dir() {
+        bail!("snapshot '{snapshot}' does not exist");
+    }
+
+    // Listed under the lock, so that a name assigned before the lock was taken is not missed.
     let names = list_snapshot_names(mirror)?;
     let dir = mirror_dir(mirror);
+    let mut removed_names = Vec::new();
+    let mut failed_names = Vec::new();
     for (name, target) in names {
         if target == *snapshot {
             match std::fs::remove_file(dir.join(&name)) {
-                Ok(()) => println!("Removed snapshot name '{name}' (target removed)"),
-                Err(err) => eprintln!("Failed to remove snapshot name '{name}' - {err}"),
+                Ok(()) => removed_names.push(name),
+                Err(err) => failed_names.push((name, err.to_string())),
             }
         }
     }
-    fixup_latest_symlink_for_removal(mirror, snapshot)?;
+    removed_names.sort_unstable();
+    failed_names.sort_unstable();
 
-    locked.remove_dir(&path)?;
+    let latest_symlink = fixup_latest_symlink_for_removal(mirror, snapshot);
+
+    locked.remove_dir(&path).map_err(|err| {
+        format_err!(
+            "{err} - the snapshot directory may be left partially removed, retry to finish it"
+        )
+    })?;
     drop(locked);
-    Ok(())
+    Ok(SnapshotRemovalInfo {
+        removed_names,
+        failed_names,
+        latest_symlink,
+    })
 }
 
 /// Run a garbage collection on the underlying pool.

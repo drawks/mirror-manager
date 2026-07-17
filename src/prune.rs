@@ -271,10 +271,18 @@ pub fn prune_snapshots(
             println!("\nNothing to prune.");
         } else {
             println!("\nRemoving {remove_count} snapshot(s)..");
+            let mut cleanup_errors = 0;
             for action in &actions {
                 if action.keep.is_none() {
-                    remove_snapshot(locked, &action.snapshot)?;
+                    let removal = remove_snapshot(locked, &action.snapshot)?;
+                    removal.print();
+                    cleanup_errors += removal.cleanup_errors().len();
                 }
+            }
+            // A symlink left behind fails the run like it fails a single removal, only after the
+            // other snapshots are dealt with, as the ones already removed are gone either way.
+            if cleanup_errors > 0 {
+                bail!("{cleanup_errors} cleanup step(s) failed while removing snapshots");
             }
         }
     }
