@@ -1,3 +1,157 @@
+rust-proxmox-offline-mirror (0.8.0) trixie; urgency=medium
+
+  * fix #4379: maintain a "last" symlink to the most recent snapshot of each
+    mirror, a stable path for sources.list entries and scripts. It can be
+    renamed or disabled with the latest-symlink-name and latest-symlink
+    options, and left unchanged for a single run with `snapshot create
+    --latest-symlink false`. When its snapshot is removed, it moves to the
+    next older one. An existing "last" symlink is taken over, while a file or
+    directory of that name has to be removed, or another name configured,
+    before snapshots can be created.
+
+  * mirror: add persistent snapshot names with the new `mirror snapshot name`
+    and `unname` commands, or with `snapshot create --name`. A name keeps
+    pointing to the same snapshot and protects it from pruning by default.
+    Other symlinks to a snapshot in the mirror directory count as names too.
+    The snapshot listing shows the names and the target of the latest
+    symlink. Its JSON output changes from a map of mirror ids to a "mirrors"
+    array with the id, snapshots, names and latest symlink of each mirror, so
+    scripts reading it need an update.
+
+  * fix #5863: mirror: add snapshot pruning with the retention options known
+    from Proxmox Backup Server (keep-last, keep-hourly, keep-daily,
+    keep-weekly, keep-monthly, keep-yearly) through the new `mirror snapshot
+    prune` and `prune-all` commands. A dry run shows what would be kept and
+    why. The snapshot the latest symlink points to is always kept.
+
+  * mirror: replace the verify option of mirrors and media with verify-mode,
+    which adds a size mode between none and full. Size mode compares cached
+    file sizes against repository metadata, or against source files when
+    syncing a medium. It detects truncated files at little cost and is now
+    recommended by the setup wizard. Existing configurations keep their
+    behavior, with true meaning full and false meaning none; use
+    `config mirror update --id <id> --verify-mode size` to switch. The old
+    option name is still accepted, but needs an explicit value on the command
+    line, and configuration listings show verify-mode instead. Older versions
+    cannot read a configuration written by this one.
+
+  * mirror: speed up snapshot creation:
+    - download up to four binary packages in parallel with --max-downloads.
+    - let snapshot creations, diffs and medium syncs of different mirrors on
+      one pool run at the same time, instead of waiting for each other or
+      failing on the lock timeout.
+    - speed up the package and section filters.
+
+  * mirror: allow only one snapshot operation per mirror at a time, as two
+    creations at once could write into the same snapshot, and a slow one
+    finishing late could move the latest symlink back. Removing, naming and
+    pruning snapshots, removing the mirror, changing its base-dir or
+    latest-symlink settings, and syncing a medium wait up to five seconds for
+    a running snapshot operation of the same mirror, then fail, so scheduled
+    jobs for one mirror must not overlap. Different mirrors still run in
+    parallel, even when they share a base directory.
+
+  * pool: repair damaged cached files instead of failing snapshot creation or
+    medium sync. The file is downloaded again and written into its existing
+    pool entry, which also repairs every older snapshot using it. A file
+    whose size merely disagrees with the index is kept if its checksum
+    matches. Entries that older versions filed under the digest of another
+    file are replaced.
+
+  * mirror: check downloads against every digest the repository gives, and
+    decompressed indices against the reference for the uncompressed file. A
+    repository with inconsistent digests or a stale uncompressed index now
+    fails the snapshot creation instead of storing inconsistent data.
+
+  * mirror: verify repository signatures against all keys of a keyring at
+    once. With a keyring like the Debian archive keyring, a successful
+    verification printed errors for every key that did not sign.
+
+  * pool: refuse paths from repository indices that lead out of the mirror
+    directory. A repository signed with a trusted key could otherwise create
+    files and directories elsewhere on the host.
+
+  * mirror: limit the duration of repository requests, so a stalled
+    connection no longer blocks snapshot creation forever. A request may take
+    15 minutes plus the transfer time of its file at 64 KiB/s. The new
+    request-timeout option sets a fixed limit of up to a week instead, or no
+    limit with 0.
+
+  * mirror: add a `verify` command for on-demand pool checks, either of all
+    checksums or a quick check for files truncated to empty.
+
+  * mirror: add `snapshot diff --packages` to list added, removed and changed
+    binary and source packages between two snapshots.
+
+  * fix #7762: wizard: offer Proxmox Datacenter Manager repositories in the
+    interactive setup. Its enterprise repository is accessed with the key of
+    a Proxmox VE or Proxmox Backup Server subscription, Basic or higher.
+
+  * mirror: support --output-format json for snapshot list, remove, prune,
+    prune-all, gc, verify and both snapshot diff variants. Diagnostics and
+    progress go to stderr, including the log of files a garbage collection
+    removes, so the output can be piped into tools like jq. The formats are
+    described in a new documentation appendix.
+
+  * mirror: write downloaded packages to disk as they arrive, and read,
+    decompress and copy large files in pieces, so memory use no longer grows
+    with the size of a package, which can be several gigabytes. Indices that
+    are only stored, like Contents files, are no longer decompressed at all
+    when the repository offers only a compressed form. A medium sync now also
+    verifies what it copies in size mode, not only in full mode, so a damaged
+    file in the mirror fails the sync instead of reaching the medium.
+
+  * mirror: remove the temporary directories of failed or interrupted
+    snapshot creations once the next creation of the mirror succeeds. Until
+    then they keep the downloaded files safe from garbage collection, so a
+    retry does not download them again. A medium sync no longer copies them.
+
+  * mirror: rename a snapshot to a hidden name before deleting its files, so
+    a removal that fails partway no longer leaves a partial snapshot visible.
+    A removal that cannot delete all files, or adjust a symlink, reports this
+    and fails, and garbage collection tries again to delete the remaining
+    files.
+
+  * mirror: process the mirrors of the all-mirrors commands in a stable
+    order, and fail the garbage collection and the snapshot listing of all
+    mirrors when one of them could not be handled, after reporting the
+    others.
+
+  * config: fix `config mirror remove --remove-data`, which always failed
+    after deleting the data and kept the configuration entry. A mirror left
+    behind by such an attempt is repaired by the next garbage collection or
+    snapshot creation, and can be removed right away.
+
+  * config: allow resetting optional mirror properties to their default with
+    `config mirror update --delete`.
+
+  * config: apply --use-subscription in `config mirror update`, which accepted
+    it but did not change the mirror.
+
+  * medium: honor the sync option of a medium when writing to it. Whether
+    files were fsynced followed the verify option instead, so a medium set to
+    sync but not to verify was written without fsync.
+
+  * cli: accept --config anywhere on the command line.
+
+  * output: show sizes in binary units like MiB or GiB instead of bytes in
+    summaries.
+
+  * gc: collect a shared pool only once, even when mirrors spell its base
+    directory differently.
+
+  * medium: fix the always-zero sum of size differences in diff output.
+
+  * docs: note that debug symbol packages are in a separate repository,
+    which can be mirrored like any other Proxmox repository.
+
+  * docs and help: fix a wrong command name, a wrong APT directory and
+    mislabeled fields in the sources.list examples, describe what the
+    use-subscription option and the helper's --product option do, and fix
+    typos.
+
+ -- Proxmox Support Team <support@proxmox.com>  Tue, 20 Oct 2026 19:32:38 +0200
+
 rust-proxmox-offline-mirror (0.7.4) trixie; urgency=medium
 
   * fix #6895: wizard: include non-free-firmware in auto-added Debian repos
