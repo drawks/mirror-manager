@@ -96,6 +96,14 @@ filters should work:
 Please refer to https://packages.debian.org/bookworm/ for a list of Debian archive sections and
 their contents.
 
+.. note::
+
+   Proxmox releases based on Debian Bookworm and Trixie ship their debug symbol (``-dbgsym``)
+   packages in a dedicated repository, so the filters above do not apply to them. To have the
+   debug symbols offline, mirror that repository like any other Proxmox repository: component
+   ``<product>-dbgsym`` at ``https://dbgsym.proxmox.com/debian/<product>``, for example
+   ``pve-dbgsym`` at ``https://dbgsym.proxmox.com/debian/pve``.
+
 Space Management
 ----------------
 
