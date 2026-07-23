@@ -31,6 +31,7 @@ use proxmox_offline_mirror_cmds::*;
 enum Distro {
     Debian,
     Pbs,
+    Pdm,
     Pmg,
     Pve,
     PveCeph,
@@ -41,6 +42,7 @@ impl Display for Distro {
         match self {
             Distro::Debian => write!(f, "debian"),
             Distro::Pbs => write!(f, "pbs"),
+            Distro::Pdm => write!(f, "pdm"),
             Distro::Pmg => write!(f, "pmg"),
             Distro::Pve => write!(f, "pve"),
             Distro::PveCeph => write!(f, "ceph"),
@@ -228,6 +230,7 @@ fn action_add_mirror(config: &SectionConfigData) -> Result<Vec<MirrorConfig>, Er
         let distros = &[
             (Distro::Pve, "Proxmox VE"),
             (Distro::Pbs, "Proxmox Backup Server"),
+            (Distro::Pdm, "Proxmox Datacenter Manager"),
             (Distro::Pmg, "Proxmox Mail Gateway"),
             (Distro::PveCeph, "Proxmox Ceph"),
             (Distro::Debian, "Debian"),
@@ -239,7 +242,12 @@ fn action_add_mirror(config: &SectionConfigData) -> Result<Vec<MirrorConfig>, Er
             (Release::Bookworm, "Bookworm"),
             (Release::Bullseye, "Bullseye"),
         ];
-        let release = read_selection_from_tty("Select release", releases, Some(0))?;
+        let release = match dist {
+            // PDM (version 1.0 or higher) is only published for Trixie, so
+            // there is nothing to select.
+            Distro::Pdm => &Release::Trixie,
+            _ => read_selection_from_tty("Select release", releases, Some(0))?,
+        };
 
         let mut add_debian_repo = false;
 
@@ -370,6 +378,21 @@ fn action_add_mirror(config: &SectionConfigData) -> Result<Vec<MirrorConfig>, Er
                     (Distro::Pbs, &ProxmoxVariant::Enterprise) => Some(ProductType::Pbs),
                     (Distro::Pmg, &ProxmoxVariant::Enterprise) => Some(ProductType::Pmg),
                     (Distro::Pve, &ProxmoxVariant::Enterprise) => Some(ProductType::Pve),
+                    (Distro::Pdm, &ProxmoxVariant::Enterprise) => {
+                        // PDM has no dedicated subscription of its own; its enterprise
+                        // repository is unlocked by any Basic (or higher) PVE or PBS
+                        // subscription key.
+                        let products = &[(ProductType::Pve, "PVE"), (ProductType::Pbs, "PBS")];
+                        Some(
+                            read_selection_from_tty(
+                                "Select subscription (Basic or higher) to use \
+                                    for the PDM enterprise repository",
+                                products,
+                                Some(0),
+                            )?
+                            .clone(),
+                        )
+                    }
                     _ => None,
                 };
 
