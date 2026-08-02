@@ -1587,6 +1587,24 @@ subtest "removal reports what it could not clean up" => sub {
     like($data->{'cleanup-errors'}[0], qr/adjust 'last'/, "and lists the failed step");
     ok(!exists $data->{'latest-symlink'}, "without claiming a new symlink target");
 
+    # A removal that fails halfway leaves the directory behind, partially. Pruning then has to
+    # report the snapshot as still there, with the reason, and count only what is gone.
+    rmdir("$cdir/2026-99-99T99:99:99Z") or die "rmdir: $!\n";
+    make_path("$cdir/$newer", "$cdir/$older/dists");
+    PVE::Tools::file_set_contents("$cdir/$older/dists/Release", "stuck\n");
+    SKIP: {
+        skip "root can unlink from a read-only directory", 4 if $> == 0;
+        chmod(0555, "$cdir/$older/dists") or die "chmod: $!\n";
+        $out = pom_fails(
+            "mirror snapshot prune cleanup-mirror --keep-last 1",
+            "a removal that fails halfway fails the prune",
+            qr/1 error\(s\) while removing snapshots/,
+        );
+        like($out, qr/Removed 0 of 1 selected snapshot/, "the report counts nothing as removed");
+        ok(-d "$cdir/$older", "which really is still there");
+        chmod(0755, "$cdir/$older/dists") or die "chmod: $!\n";
+    }
+
     pom_ok("config mirror remove --id cleanup-mirror --remove-data true");
 };
 

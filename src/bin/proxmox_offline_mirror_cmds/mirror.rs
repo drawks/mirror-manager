@@ -749,9 +749,19 @@ async fn prune_snapshots(
     let config_path = get_config_path();
 
     let (mirror, _section_config) = open_mirror(&config_path, &id, dry_run)?;
-    prune::prune_snapshots(&mirror, &keep_options, gc, ignore_names)?;
+    let info = prune::prune_snapshots(&mirror, &keep_options, gc, ignore_names)?;
+    info.print();
 
-    Ok(())
+    // Report first, fail afterwards: the snapshots are already removed at this point, so the
+    // caller needs to see which ones went and which did not, whatever the exit status says. A
+    // cleanup step that failed after a removal counts as an error, but not as a failed removal.
+    let failures = info.failure_count() + info.cleanup_error_count();
+    match (failures, info.gc_error.is_some()) {
+        (0, false) => Ok(()),
+        (0, true) => bail!("garbage collection failed"),
+        (n, false) => bail!("{n} error(s) while removing snapshots"),
+        (n, true) => bail!("{n} error(s) while removing snapshots, and garbage collection failed"),
+    }
 }
 
 #[api(
@@ -823,7 +833,10 @@ async fn prune_all_snapshots(
             }
         };
         match prune::prune_snapshots(&mirror, &keep_options, false, ignore_names) {
-            Ok(_) => {}
+            Ok(info) => {
+                info.print();
+                error_count += info.failure_count() + info.cleanup_error_count();
+            }
             Err(err) => {
                 error_count += 1;
                 eprintln!("  failed to prune '{mirror_id}' - {err}");

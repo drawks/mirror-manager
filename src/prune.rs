@@ -7,7 +7,7 @@ use anyhow::{Error, bail};
 
 use proxmox_human_byte::HumanByte;
 
-use crate::mirror::{MirrorAccess, gc, list_snapshots, remove_snapshot};
+use crate::mirror::{MirrorAccess, SnapshotRemovalInfo, gc, list_snapshots, remove_snapshot};
 use crate::snapshot_name::{latest_symlink_snapshot, list_snapshot_names};
 use crate::types::{PruneOptions, Snapshot};
 
@@ -179,9 +179,109 @@ pub fn compute_prune_actions(
     Ok(actions)
 }
 
+/// Outcome of a prune run, for callers reporting to the user.
+pub struct PruneInfo {
+    /// Per-snapshot decisions, newest-first.
+    pub actions: Vec<PruneAction>,
+    /// Names pinned to a snapshot, sorted, for the snapshots in `actions`.
+    pub names: HashMap<Snapshot, Vec<String>>,
+    /// Details of each snapshot whose directory was removed, empty on a dry run. A removal can
+    /// still carry cleanup errors, for a symlink that could not be adjusted afterwards.
+    pub removals: Vec<(Snapshot, SnapshotRemovalInfo)>,
+    /// Snapshots whose removal failed, with the reason. Their directory is still there.
+    pub failures: Vec<(Snapshot, String)>,
+    /// Whether a garbage collection was requested.
+    pub gc_requested: bool,
+    /// Removed pool files and freed bytes, if a garbage collection actually ran.
+    pub gc: Option<(usize, u64)>,
+    /// Why the requested garbage collection failed, if it did.
+    pub gc_error: Option<String>,
+    /// Whether this was a dry run, so nothing in `actions` was applied.
+    pub dry_run: bool,
+}
+
+impl PruneInfo {
+    /// Number of snapshots selected for removal, whether that removal then succeeded or not.
+    pub fn remove_count(&self) -> usize {
+        self.actions.iter().filter(|a| a.keep.is_none()).count()
+    }
+
+    /// Number of snapshots that were selected for removal but could not be removed.
+    pub fn failure_count(&self) -> usize {
+        self.failures.len()
+    }
+
+    /// Number of cleanup steps that failed after a snapshot was already removed.
+    pub fn cleanup_error_count(&self) -> usize {
+        self.removals
+            .iter()
+            .map(|(_, info)| info.cleanup_errors().len())
+            .sum()
+    }
+
+    /// Report the outcome in the interactive text format.
+    pub fn print(&self) {
+        if self.actions.is_empty() {
+            println!("No snapshots to prune.");
+        }
+        for action in &self.actions {
+            let suffix = match self.names.get(&action.snapshot) {
+                Some(names) => format!(" ({})", names.join(", ")),
+                None => String::new(),
+            };
+            match &action.keep {
+                Some(reason) => println!("keep:   {}{suffix} ({reason})", action.snapshot),
+                None => println!("remove: {}{suffix}", action.snapshot),
+            }
+        }
+
+        let remove_count = self.remove_count();
+        if self.dry_run {
+            if !self.actions.is_empty() {
+                if self.gc_requested {
+                    println!(
+                        "\nDry run: would remove {remove_count} snapshot(s) and run garbage collection."
+                    );
+                } else {
+                    println!("\nDry run: would remove {remove_count} snapshot(s).");
+                }
+            }
+            return;
+        }
+
+        if !self.actions.is_empty() {
+            if remove_count == 0 {
+                println!("\nNothing to prune.");
+            } else {
+                println!(
+                    "\nRemoved {} of {remove_count} selected snapshot(s)",
+                    self.removals.len()
+                );
+                for (_snapshot, info) in &self.removals {
+                    info.print();
+                }
+                for (snapshot, err) in &self.failures {
+                    eprintln!("Failed to remove {snapshot} - {err}");
+                }
+            }
+        }
+
+        if let Some((count, bytes)) = self.gc {
+            println!(
+                "\nGarbage collection removed {count} files totalling {}",
+                HumanByte::from(bytes)
+            );
+        }
+        if let Some(err) = &self.gc_error {
+            eprintln!("\nGarbage collection failed - {err}");
+        }
+    }
+}
+
 /// Prune snapshots according to retention options.
 ///
-/// Returns the number of snapshots removed.
+/// Reports what it decided and did rather than printing, so callers can render the outcome as
+/// text or as a structured document. On a dry run nothing is removed and `removals` stays empty.
 ///
 /// A real run needs the lifecycle lock for the whole run, not one per removal: both the snapshot
 /// list and the name listing feed `compute_prune_actions`, so a removal finishing in between
@@ -193,31 +293,42 @@ pub fn prune_snapshots(
     options: &PruneOptions,
     run_gc: bool,
     ignore_names: bool,
-) -> Result<usize, Error> {
+) -> Result<PruneInfo, Error> {
     // Validate options up front so behavior is consistent regardless of whether the mirror
     // currently has any snapshots.
     if !options.keeps_something() {
         bail!("no prune options specified, refusing to remove all snapshots");
     }
 
+    let dry_run = mirror.is_dry_run();
     let config = mirror.config();
     let snapshots = list_snapshots(config)?;
 
-    let mut remove_count = 0;
-    if snapshots.is_empty() {
-        println!("No snapshots to prune.");
-    } else {
+    let mut info = PruneInfo {
+        actions: Vec::new(),
+        names: HashMap::new(),
+        removals: Vec::new(),
+        failures: Vec::new(),
+        gc_requested: run_gc,
+        gc: None,
+        gc_error: None,
+        dry_run,
+    };
+
+    if !snapshots.is_empty() {
         // Propagate errors here: silently treating a read failure as "no names" would drop the
         // protection that named snapshots are supposed to provide and delete data the user
         // marked to keep.
         let named_map = list_snapshot_names(config)?;
         let named_set: HashSet<Snapshot> = named_map.values().copied().collect();
-        let mut names_by_snap: HashMap<Snapshot, Vec<&str>> = HashMap::new();
         for (name, snap) in &named_map {
-            names_by_snap.entry(*snap).or_default().push(name.as_str());
+            info.names.entry(*snap).or_default().push(name.clone());
+        }
+        for names in info.names.values_mut() {
+            names.sort_unstable();
         }
 
-        let mut actions = compute_prune_actions(&snapshots, &named_set, options, ignore_names)?;
+        info.actions = compute_prune_actions(&snapshots, &named_set, options, ignore_names)?;
 
         // Never remove what the latest symlink serves. That is the newest snapshot, which every
         // keep option keeps anyway, unless a creation skipped the symlink update: then removing it
@@ -225,77 +336,44 @@ pub fn prune_snapshots(
         // Read errors propagate for the same reason as with the names above.
         if let Some(name) = config.get_latest_symlink_name()
             && let Some(latest) = latest_symlink_snapshot(config, name)?
-            && let Some(action) = actions
+            && let Some(action) = info
+                .actions
                 .iter_mut()
                 .find(|action| action.snapshot == latest && action.keep.is_none())
         {
             action.keep = Some(KeepReason::LatestSymlink);
         }
 
-        for action in &actions {
-            let name_suffix = match names_by_snap.get(&action.snapshot) {
-                Some(names) => {
-                    let mut names = names.clone();
-                    names.sort_unstable();
-                    format!(" ({})", names.join(", "))
-                }
-                None => String::new(),
-            };
-
-            match &action.keep {
-                Some(reason) => {
-                    println!("keep:   {}{name_suffix} ({reason})", action.snapshot);
-                }
-                None => {
-                    remove_count += 1;
-                    println!("remove: {}{name_suffix}", action.snapshot);
-                }
-            }
-        }
-
-        let locked = match mirror {
-            MirrorAccess::Locked(locked) => locked,
-            MirrorAccess::DryRun(_) => {
-                if run_gc {
-                    println!(
-                        "\nDry run: would remove {remove_count} snapshot(s) and run garbage collection."
-                    );
-                } else {
-                    println!("\nDry run: would remove {remove_count} snapshot(s).");
-                }
-                return Ok(0);
-            }
-        };
-
-        if remove_count == 0 {
-            println!("\nNothing to prune.");
-        } else {
-            println!("\nRemoving {remove_count} snapshot(s)..");
-            let mut cleanup_errors = 0;
-            for action in &actions {
+        if let MirrorAccess::Locked(locked) = mirror {
+            // Record a failed removal and carry on rather than propagating: bailing here would
+            // discard the whole report, leaving the caller unable to say which snapshots were
+            // already gone. The failure count is reported back and turns into an error at the
+            // end of the run.
+            for action in &info.actions {
                 if action.keep.is_none() {
-                    let removal = remove_snapshot(locked, &action.snapshot)?;
-                    removal.print();
-                    cleanup_errors += removal.cleanup_errors().len();
+                    match remove_snapshot(locked, &action.snapshot) {
+                        Ok(removal) => info.removals.push((action.snapshot, removal)),
+                        Err(err) => info.failures.push((action.snapshot, err.to_string())),
+                    }
                 }
-            }
-            // A symlink left behind fails the run like it fails a single removal, only after the
-            // other snapshots are dealt with, as the ones already removed are gone either way.
-            if cleanup_errors > 0 {
-                bail!("{cleanup_errors} cleanup step(s) failed while removing snapshots");
             }
         }
     }
 
     // Run GC also when nothing was pruned, a scheduled prune with --gc should still collect
-    // garbage left behind by earlier interrupted or failed runs.
-    if run_gc && !mirror.is_dry_run() {
-        println!("\nRunning garbage collection..");
-        let (count, bytes) = gc(config)?;
-        println!("Removed {count} files totalling {}", HumanByte::from(bytes));
+    // garbage left behind by earlier interrupted or failed runs. A dry run stays read-only,
+    // including for a mirror without any snapshots.
+    // Record a failed collection instead of propagating it, for the same reason as above: the
+    // snapshots are already gone at this point, so bailing would leave the caller with no way
+    // to report what the run did before it ran into trouble.
+    if run_gc && !dry_run {
+        match gc(config) {
+            Ok(result) => info.gc = Some(result),
+            Err(err) => info.gc_error = Some(err.to_string()),
+        }
     }
 
-    Ok(remove_count)
+    Ok(info)
 }
 
 #[cfg(test)]
