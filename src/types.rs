@@ -34,6 +34,10 @@ pub const MEDIA_ID_SCHEMA: Schema = StringSchema::new("Medium name.")
     .max_length(32)
     .schema();
 
+// Keys are matched loosely and treated opaquely: only the leading product tag is inspected (by
+// SubscriptionKey::product), while the trailing '.*' covers the rest, including the optional
+// '-arm-' architecture marker of arm64 keys. This keeps the mirror architecture-agnostic; do not
+// tighten it into a per-architecture format, that would silently stop accepting arm64 keys.
 #[rustfmt::skip]
 #[macro_export]
 macro_rules! PROXMOX_SUBSCRIPTION_KEY_REGEX_STR { () => { r"(?:pom-|pve\d+[a-z]-|pbs[a-z]-|pmg[a-z]-).*" }; }
@@ -113,4 +117,28 @@ pub struct Diff {
     pub added: DiffMember,
     pub changed: DiffMember,
     pub removed: DiffMember,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PROXMOX_SUBSCRIPTION_KEY_REGEX;
+
+    #[test]
+    fn subscription_key_regex_stays_architecture_agnostic() {
+        // both x86 keys and arm64 keys (carrying the '-arm-' marker) must be accepted, so the
+        // mirror can manage offline keys for either architecture
+        for key in [
+            "pve4s-0011223344",
+            "pve4s-arm-0011223344",
+            "pbss-0011223344",
+            "pbss-arm-0011223344",
+            "pmgs-arm-0011223344",
+            "pom-0011223344",
+        ] {
+            assert!(
+                PROXMOX_SUBSCRIPTION_KEY_REGEX.is_match(key),
+                "{key} must match"
+            );
+        }
+    }
 }
