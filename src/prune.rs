@@ -206,6 +206,15 @@ impl PruneInfo {
         self.actions.iter().filter(|a| a.keep.is_none()).count()
     }
 
+    /// Number of snapshots that are actually gone, or would be on a dry run.
+    pub fn removed_count(&self) -> usize {
+        if self.dry_run {
+            self.remove_count()
+        } else {
+            self.removals.len()
+        }
+    }
+
     /// Number of snapshots that were selected for removal but could not be removed.
     pub fn failure_count(&self) -> usize {
         self.failures.len()

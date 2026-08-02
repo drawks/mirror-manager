@@ -19,10 +19,11 @@ use proxmox_offline_mirror::mirror::MirrorAccess;
 use proxmox_offline_mirror::prune;
 use proxmox_offline_mirror::snapshot_name;
 use proxmox_offline_mirror::types::{
-    GcSummary, LatestSymlinkEntry, MIRROR_ID_SCHEMA, MirrorGcSummary, MirrorSnapshotList,
-    PruneOptions, SNAPSHOT_NAME_SCHEMA, Snapshot, SnapshotChangedFileEntry, SnapshotFileDiff,
-    SnapshotFileEntry, SnapshotListSummary, SnapshotNameEntry, SnapshotPackageDiff,
-    SnapshotRemovalSummary, VerifyMode,
+    GcSummary, LatestSymlinkEntry, MIRROR_ID_SCHEMA, MirrorGcSummary, MirrorPruneSummary,
+    MirrorSnapshotList, PoolVerifySummary, PruneEntry, PruneOptions, PruneSummary,
+    SNAPSHOT_NAME_SCHEMA, Snapshot, SnapshotChangedFileEntry, SnapshotFileDiff, SnapshotFileEntry,
+    SnapshotListSummary, SnapshotNameEntry, SnapshotPackageDiff, SnapshotRemovalSummary,
+    VerifyMode, VerifySummary,
 };
 
 use super::get_config_path;
@@ -493,19 +494,7 @@ async fn garbage_collect(id: Option<String>, param: Value) -> Result<(), Error> 
             HumanByte::from(size)
         );
     } else {
-        let summary = GcSummary {
-            mirrors: per_mirror
-                .into_iter()
-                .map(|(id, (count, size))| MirrorGcSummary {
-                    id,
-                    removed_files: count as u64,
-                    removed_bytes: size,
-                })
-                .collect(),
-            removed_files: count as u64,
-            removed_bytes: size,
-            errors: error_count,
-        };
+        let summary = gc_summary(per_mirror, error_count);
         format_and_print_result(&serde_json::to_value(&summary)?, &output_format);
     }
 
@@ -734,6 +723,10 @@ async fn unname_snapshot(id: String, name: String, _param: Value) -> Result<(), 
                 default: false,
                 description: "Don't protect named snapshots from pruning.",
             },
+            "output-format": {
+                schema: OUTPUT_FORMAT,
+                optional: true,
+            },
         },
     },
  )]
@@ -744,23 +737,104 @@ async fn prune_snapshots(
     dry_run: bool,
     gc: bool,
     ignore_names: bool,
-    _param: Value,
+    param: Value,
 ) -> Result<(), Error> {
+    let output_format = get_output_format(&param);
     let config_path = get_config_path();
 
     let (mirror, _section_config) = open_mirror(&config_path, &id, dry_run)?;
     let info = prune::prune_snapshots(&mirror, &keep_options, gc, ignore_names)?;
-    info.print();
+
+    let failures = info.failure_count() + info.cleanup_error_count();
+    let gc_failed = info.gc_error.is_some();
+    if output_format == "text" {
+        info.print();
+    } else {
+        let mirror = mirror_prune_summary(&id, &info);
+        let summary = PruneSummary {
+            kept: mirror.kept,
+            removed: mirror.removed,
+            // Emit the document whenever a collection was attempted, like `prune-all` does, so
+            // a failed collection is distinguishable from one that was never requested.
+            gc: (gc && !dry_run).then(|| {
+                let results = info.gc.map(|res| (id.clone(), res)).into_iter().collect();
+                gc_summary(results, u64::from(gc_failed))
+            }),
+            mirrors: vec![mirror],
+            dry_run,
+            errors: failures as u64,
+        };
+        format_and_print_result(&serde_json::to_value(&summary)?, &output_format);
+    }
 
     // Report first, fail afterwards: the snapshots are already removed at this point, so the
-    // caller needs to see which ones went and which did not, whatever the exit status says. A
-    // cleanup step that failed after a removal counts as an error, but not as a failed removal.
-    let failures = info.failure_count() + info.cleanup_error_count();
-    match (failures, info.gc_error.is_some()) {
+    // caller needs to see which ones went and which did not, whatever the exit status says.
+    match (failures, gc_failed) {
         (0, false) => Ok(()),
         (0, true) => bail!("garbage collection failed"),
         (n, false) => bail!("{n} error(s) while removing snapshots"),
         (n, true) => bail!("{n} error(s) while removing snapshots, and garbage collection failed"),
+    }
+}
+
+/// Convert one mirror's prune outcome into its reportable summary.
+fn mirror_prune_summary(id: &str, info: &prune::PruneInfo) -> MirrorPruneSummary {
+    let snapshots: Vec<PruneEntry> = info
+        .actions
+        .iter()
+        .map(|action| {
+            let error = info
+                .failures
+                .iter()
+                .find(|(snapshot, _)| *snapshot == action.snapshot)
+                .map(|(_, err)| err.clone());
+            let cleanup_errors = info
+                .removals
+                .iter()
+                .find(|(snapshot, _)| *snapshot == action.snapshot)
+                .map(|(_, removal)| removal.cleanup_errors())
+                .unwrap_or_default();
+            PruneEntry {
+                snapshot: action.snapshot,
+                keep: action.keep.is_some(),
+                reason: action.keep.as_ref().map(|reason| reason.to_string()),
+                names: info
+                    .names
+                    .get(&action.snapshot)
+                    .cloned()
+                    .unwrap_or_default(),
+                error,
+                cleanup_errors,
+            }
+        })
+        .collect();
+    // On a dry run nothing is applied, so report the selection; otherwise report what actually
+    // happened, so a partially failed run does not claim snapshots it could not remove.
+    let selected = info.remove_count() as u64;
+    MirrorPruneSummary {
+        id: id.to_string(),
+        kept: snapshots.len() as u64 - selected,
+        removed: info.removed_count() as u64,
+        snapshots,
+    }
+}
+
+/// Build a [`GcSummary`] from per-mirror garbage collection results and a failure count.
+fn gc_summary(per_mirror: Vec<(String, (usize, u64))>, errors: u64) -> GcSummary {
+    let removed_files = per_mirror.iter().map(|(_, (count, _))| *count as u64).sum();
+    let removed_bytes = per_mirror.iter().map(|(_, (_, size))| *size).sum();
+    GcSummary {
+        mirrors: per_mirror
+            .into_iter()
+            .map(|(id, (count, size))| MirrorGcSummary {
+                id,
+                removed_files: count as u64,
+                removed_bytes: size,
+            })
+            .collect(),
+        removed_files,
+        removed_bytes,
+        errors,
     }
 }
 
@@ -789,6 +863,10 @@ async fn prune_snapshots(
                 default: false,
                 description: "Don't protect named snapshots from pruning.",
             },
+            "output-format": {
+                schema: OUTPUT_FORMAT,
+                optional: true,
+            },
         },
     },
  )]
@@ -798,8 +876,10 @@ async fn prune_all_snapshots(
     dry_run: bool,
     gc: bool,
     ignore_names: bool,
-    _param: Value,
+    param: Value,
 ) -> Result<(), Error> {
+    let output_format = get_output_format(&param);
+    let text = output_format == "text";
     let config_path = get_config_path();
 
     let (config, _digest) = proxmox_offline_mirror::config::config(&config_path)?;
@@ -810,7 +890,9 @@ async fn prune_all_snapshots(
         bail!("no prune options specified, refusing to remove all snapshots");
     }
 
-    let mut error_count = 0;
+    let mut prune_errors = 0u64;
+    let mut gc_errors = 0u64;
+    let mut per_mirror = Vec::new();
     // Deduplicate GC by base dir: mirrors commonly share a base directory (and thus a pool),
     // and running GC once per mirror would re-walk the same tree N times.
     let mut gc_targets: HashMap<PathBuf, MirrorConfig> = HashMap::new();
@@ -823,22 +905,27 @@ async fn prune_all_snapshots(
         // Read the entry per mirror, for the same reason as `create-all`: the earlier mirrors
         // of this run can take a long time, and a configuration change made in the meantime
         // has to apply to the ones still to come.
-        println!("Pruning '{mirror_id}'..");
+        if text {
+            println!("Pruning '{mirror_id}'..");
+        }
         let mirror = match open_mirror(&config_path, &mirror_id, dry_run) {
             Ok((mirror, _section_config)) => mirror,
             Err(err) => {
-                error_count += 1;
+                prune_errors += 1;
                 eprintln!("  skipping mirror '{mirror_id}' - {err}");
                 continue;
             }
         };
         match prune::prune_snapshots(&mirror, &keep_options, false, ignore_names) {
             Ok(info) => {
-                info.print();
-                error_count += info.failure_count() + info.cleanup_error_count();
+                if text {
+                    info.print();
+                }
+                prune_errors += (info.failure_count() + info.cleanup_error_count()) as u64;
+                per_mirror.push(mirror_prune_summary(&mirror_id, &info));
             }
             Err(err) => {
-                error_count += 1;
+                prune_errors += 1;
                 eprintln!("  failed to prune '{mirror_id}' - {err}");
             }
         }
@@ -847,11 +934,14 @@ async fn prune_all_snapshots(
                 .entry(pool_dedup_key(&mirror.config().base_dir))
                 .or_insert_with(|| mirror.config().clone());
         }
-        println!();
+        if text {
+            println!();
+        }
     }
 
+    let mut gc_results = Vec::new();
     if dry_run {
-        if !gc_targets.is_empty() {
+        if text && !gc_targets.is_empty() {
             println!(
                 "Dry run: would run garbage collection on {} pool(s).",
                 gc_targets.len()
@@ -859,16 +949,21 @@ async fn prune_all_snapshots(
         }
     } else {
         for mirror_config in gc_targets.values() {
-            println!(
-                "Running garbage collection on '{}'..",
-                mirror_config.base_dir
-            );
+            if text {
+                println!(
+                    "Running garbage collection on '{}'..",
+                    mirror_config.base_dir
+                );
+            }
             match mirror::gc(mirror_config) {
                 Ok((count, bytes)) => {
-                    println!("Removed {count} files totalling {}", HumanByte::from(bytes));
+                    if text {
+                        println!("Removed {count} files totalling {}", HumanByte::from(bytes));
+                    }
+                    gc_results.push((mirror_config.id.clone(), (count, bytes)));
                 }
                 Err(err) => {
-                    error_count += 1;
+                    gc_errors += 1;
                     eprintln!(
                         "  garbage collection of '{}' failed - {err}",
                         mirror_config.base_dir
@@ -878,6 +973,24 @@ async fn prune_all_snapshots(
         }
     }
 
+    // convert_to_typed_array iterates a HashMap, so impose an order the document can promise
+    per_mirror.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+
+    if !text {
+        let summary = PruneSummary {
+            kept: per_mirror.iter().map(|m| m.kept).sum(),
+            removed: per_mirror.iter().map(|m| m.removed).sum(),
+            mirrors: per_mirror,
+            dry_run,
+            // Emit the document whenever a collection was attempted, so an all-failed run is
+            // distinguishable from one where --gc was never passed.
+            gc: (gc && !dry_run).then(|| gc_summary(gc_results, gc_errors)),
+            errors: prune_errors,
+        };
+        format_and_print_result(&serde_json::to_value(&summary)?, &output_format);
+    }
+
+    let error_count = prune_errors + gc_errors;
     if error_count > 0 {
         bail!("encountered {error_count} error(s) during pruning or garbage collection");
     }
@@ -906,11 +1019,20 @@ const VERIFY_POOL_MODE_SCHEMA: Schema = StringSchema::new(
                 schema: VERIFY_POOL_MODE_SCHEMA,
                 optional: true,
             },
+            "output-format": {
+                schema: OUTPUT_FORMAT,
+                optional: true,
+            },
         }
+    },
+    returns: {
+        type: VerifySummary,
     },
  )]
 /// Check pool integrity without repairing files.
-async fn verify_pool(id: Option<String>, mode: Option<String>, _param: Value) -> Result<(), Error> {
+async fn verify_pool(id: Option<String>, mode: Option<String>, param: Value) -> Result<(), Error> {
+    let output_format = get_output_format(&param);
+    let text = output_format == "text";
     // the schema restricts the input to the enumerated mode names, this cannot fail
     let mode = mode.as_deref().unwrap_or("full").parse::<VerifyMode>()?;
 
@@ -925,6 +1047,7 @@ async fn verify_pool(id: Option<String>, mode: Option<String>, _param: Value) ->
     };
 
     let mut verified_dirs = HashSet::new();
+    let mut pools = Vec::new();
     let mut total_verified = 0usize;
     let mut total_errors = 0usize;
     let mut pool_errors = 0usize;
@@ -932,26 +1055,39 @@ async fn verify_pool(id: Option<String>, mode: Option<String>, _param: Value) ->
 
     for mirror_config in &mirrors {
         if !verified_dirs.insert(pool_dedup_key(&mirror_config.base_dir)) {
-            println!(
-                "{}: pool in '{}' already verified",
-                mirror_config.id, mirror_config.base_dir
-            );
+            if text {
+                println!(
+                    "{}: pool in '{}' already verified",
+                    mirror_config.id, mirror_config.base_dir
+                );
+            }
             continue;
         }
 
-        println!(
-            "Verifying pool at '{}' (via mirror '{}')..",
-            mirror_config.base_dir, mirror_config.id,
-        );
+        if text {
+            println!(
+                "Verifying pool at '{}' (via mirror '{}')..",
+                mirror_config.base_dir, mirror_config.id,
+            );
+        }
         match mirror::verify(mirror_config, mode) {
             Ok((verified, errors, bytes)) => {
                 total_verified += verified;
                 total_errors += errors;
                 total_bytes += bytes;
-                println!(
-                    "  {verified} verified, {errors} failed ({})",
-                    HumanByte::from(bytes),
-                );
+                pools.push(PoolVerifySummary {
+                    id: mirror_config.id.clone(),
+                    base_dir: mirror_config.base_dir.clone(),
+                    verified: verified as u64,
+                    failed: errors as u64,
+                    bytes,
+                });
+                if text {
+                    println!(
+                        "  {verified} verified, {errors} failed ({})",
+                        HumanByte::from(bytes),
+                    );
+                }
             }
             Err(err) => {
                 eprintln!(
@@ -961,15 +1097,28 @@ async fn verify_pool(id: Option<String>, mode: Option<String>, _param: Value) ->
                 pool_errors += 1;
             }
         }
-        println!();
+        if text {
+            println!();
+        }
     }
 
-    println!(
-        "Total: {total_verified} verified, {total_errors} failed ({})",
-        HumanByte::from(total_bytes),
-    );
-    if pool_errors > 0 {
-        println!("{pool_errors} pool(s) could not be verified");
+    if text {
+        println!(
+            "Total: {total_verified} verified, {total_errors} failed ({})",
+            HumanByte::from(total_bytes),
+        );
+        if pool_errors > 0 {
+            println!("{pool_errors} pool(s) could not be verified");
+        }
+    } else {
+        let summary = VerifySummary {
+            pools,
+            verified: total_verified as u64,
+            failed: total_errors as u64,
+            bytes: total_bytes,
+            errors: pool_errors as u64,
+        };
+        format_and_print_result(&serde_json::to_value(&summary)?, &output_format);
     }
 
     match (total_errors, pool_errors) {

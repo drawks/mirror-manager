@@ -358,8 +358,10 @@ that were added or removed, or whose versions changed:
 Binary packages are reported as ``<name>:<architecture>``; a package that appears with a different
 version in the newer snapshot is reported as changed, showing both versions.
 
-Both diff variants, as well as ``mirror snapshot remove`` and ``mirror gc``, support
-``--output-format json`` for use in scripts.
+Both diff variants support ``--output-format json`` for use in scripts. The same option is available
+for ``mirror snapshot list``, ``remove``, ``prune``, ``prune-all``, ``mirror gc``, and
+``mirror verify``. Diagnostics and progress go to stderr, so the document on stdout can be piped
+straight into tools like ``jq``.
 
 Space Management
 ----------------

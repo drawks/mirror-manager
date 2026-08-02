@@ -343,6 +343,9 @@ subtest "snapshot creation" => sub {
 
     # the listing says which snapshot the stable path serves, nobody should have to readlink
     like($out, qr/^- \Q$snap1\E \[last\]$/m, "the listing marks the latest symlink's target");
+    my $data = pom_json("mirror snapshot list test-mirror");
+    is($data->{mirrors}[0]{'latest-symlink'}{name}, 'last', "JSON listing names the symlink");
+    is($data->{mirrors}[0]{'latest-symlink'}{snapshot}, $snap1, "and its target");
 };
 
 subtest "second snapshot + re-use" => sub {
@@ -668,10 +671,20 @@ subtest "verify pool" => sub {
         qr/1 file\(s\) failed verification/,
     );
     like($out, qr/Total: \d+ verified, 1 failed/, "and counts it");
+    my $damaged = pom_json("mirror verify test-mirror", noerr => 1);
+    is($damaged->{failed}, 1, "the JSON document counts it too");
     pom_ok("mirror verify test-mirror --mode size");
     sysseek($fh, 0, 0);
     syswrite($fh, $byte) or die "write: $!\n";
     close($fh);
+
+    # the per-file progress goes to stderr, so the document on stdout stays parseable
+    my $data = pom_json("mirror verify test-mirror --mode size");
+    is($data->{failed}, 0, "JSON verify reports no failures");
+    is($data->{errors}, 0, "JSON verify reports no unopenable pools");
+    is($data->{verified}, $n, "JSON verify checked every pool inode");
+    is($data->{pools}[0]{id}, 'test-mirror', "JSON verify has a per-pool entry");
+    is($data->{pools}[0]{verified}, $data->{verified}, "per-pool count matches the total");
 };
 
 subtest "gc reclaims stale publish tempfile" => sub {
@@ -818,6 +831,14 @@ subtest "config update" => sub {
     ok(-l "$mirror_dir/current", "renamed latest symlink is maintained");
     $out = pom_ok("mirror snapshot list test-mirror");
     like($out, qr/ \[current\]$/m, "the listing marks the renamed symlink's target");
+    my $data = pom_json("mirror snapshot list test-mirror");
+    is($data->{mirrors}[0]{id}, 'test-mirror', "JSON snapshot list carries the mirror id");
+    is($data->{mirrors}[0]{'latest-symlink'}{name}, 'current', "JSON listing has the new name");
+    ok(scalar($data->{mirrors}[0]{snapshots}->@*) > 0, "JSON snapshot list has snapshots");
+    ok(
+        (grep { $_->{name} eq 'tagged' } $data->{mirrors}[0]{names}->@*),
+        "JSON snapshot list reports pinned names",
+    );
 
     pom_ok("config mirror update --id test-mirror --latest-symlink-name last");
     ok(!-l "$mirror_dir/current", "renaming back removed the intermediate symlink");
@@ -1502,6 +1523,13 @@ subtest "snapshot pruning" => sub {
     $out = pom_ok("mirror snapshot prune test-mirror --keep-last 1 --dry-run");
     like($out, qr/keep-last/, "dry-run shows keep reasons");
 
+    my $data = pom_json("mirror snapshot prune test-mirror --keep-last 1 --dry-run");
+    ok($data->{'dry-run'}, "JSON prune reports the dry run");
+    is(scalar($data->{mirrors}[0]{snapshots}->@*), $before, "JSON prune decides on every snapshot");
+    ok($data->{removed} > 0, "JSON prune would remove something");
+    my ($kept_entry) = grep { $_->{keep} } $data->{mirrors}[0]{snapshots}->@*;
+    ok($kept_entry->{reason}, "kept entries carry a keep reason");
+
     $out = pom_ok("mirror snapshot list test-mirror");
     ($snap_count) = $out =~ /(\d+) snapshots/;
     is($snap_count, $before, "dry-run did not remove snapshots");
@@ -1554,6 +1582,55 @@ subtest "prune keeps what the latest symlink serves" => sub {
     pom_ok("config mirror remove --id prune-latest --remove-data true");
 };
 
+subtest "prune-all" => sub {
+    # prune-all has its own per-mirror accounting and its own JSON document, separate from the
+    # single-mirror command.
+    my $data = pom_json("mirror snapshot prune-all --keep-last 1 --dry-run");
+    ok($data->{'dry-run'}, "prune-all reports the dry run");
+    ok((grep { $_->{id} eq 'test-mirror' } $data->{mirrors}->@*), "prune-all covers the mirror");
+    ok(!exists $data->{gc}, "no gc document without --gc");
+    is($data->{errors}, 0, "prune-all reports no errors");
+
+    # with --gc the document must be present even though this run collects nothing, so a
+    # consumer can tell "collected, nothing to do" from "never ran"
+    $data = pom_json("mirror snapshot prune-all --keep-last 1 --gc");
+    ok(exists $data->{gc}, "gc document present when --gc ran");
+    is($data->{gc}{errors}, 0, "gc reports its own error count");
+};
+
+subtest "prune reports its work when garbage collection fails" => sub {
+    # Snapshot removal happens before the collection, so a collection that fails afterwards
+    # must not swallow the report. The caller needs to know which snapshots are already gone,
+    # whatever the exit status ends up being.
+    advance_time();
+    my $snap_dir = "$mirror_dir/2026-02-02T02:02:02Z";
+    mkdir($snap_dir) or die "mkdir $snap_dir: $!\n";
+
+    # A pool file whose name is the right length but not hex makes the collection's pool scan
+    # fail, while snapshot removal, which never reads the pool, still works.
+    my $bogus = "$base/.pool/sha256/" . ('z' x 64);
+    open(my $fh, '>', $bogus) or die "open $bogus: $!\n";
+    close($fh);
+
+    $out = pom_fails(
+        "mirror snapshot prune test-mirror --keep-last 1 --gc",
+        "a failed garbage collection fails the command",
+        qr/garbage collection failed/,
+    );
+    like($out, qr/^remove: \Q2026-02-02T02:02:02Z\E/m, "the report still lists what was removed");
+    ok(!-d $snap_dir, "and the snapshot really is gone");
+
+    mkdir($snap_dir) or die "mkdir $snap_dir: $!\n";
+    my $data = pom_json("mirror snapshot prune test-mirror --keep-last 1 --gc", noerr => 1);
+    ok($data, "a JSON document is emitted even though the collection failed");
+    is($data->{errors}, 0, "no snapshot removal failed");
+    is($data->{gc}{errors}, 1, "the collection failure is counted separately");
+    ok((grep { !$_->{keep} } $data->{mirrors}[0]{snapshots}->@*), "the removals are documented");
+
+    unlink($bogus) or die "unlink $bogus: $!\n";
+    pom_ok("mirror gc test-mirror");
+};
+
 subtest "removal reports what it could not clean up" => sub {
     # Once the snapshot directory is gone, a failing cleanup step must not be reported as a
     # failed removal: the caller has to learn that the snapshot is gone and what was left
@@ -1593,7 +1670,7 @@ subtest "removal reports what it could not clean up" => sub {
     make_path("$cdir/$newer", "$cdir/$older/dists");
     PVE::Tools::file_set_contents("$cdir/$older/dists/Release", "stuck\n");
     SKIP: {
-        skip "root can unlink from a read-only directory", 4 if $> == 0;
+        skip "root can unlink from a read-only directory", 12 if $> == 0;
         chmod(0555, "$cdir/$older/dists") or die "chmod: $!\n";
         $out = pom_fails(
             "mirror snapshot prune cleanup-mirror --keep-last 1",
@@ -1601,7 +1678,28 @@ subtest "removal reports what it could not clean up" => sub {
             qr/1 error\(s\) while removing snapshots/,
         );
         like($out, qr/Removed 0 of 1 selected snapshot/, "the report counts nothing as removed");
+        $data = pom_json("mirror snapshot prune cleanup-mirror --keep-last 1", noerr => 1);
+        is($data->{removed}, 0, "the document counts nothing as removed either");
+        is($data->{errors}, 1, "and one error");
+        my ($entry) = grep { $_->{snapshot} eq $older } $data->{mirrors}[0]{snapshots}->@*;
+        like($entry->{error}, qr/may be left partially removed/, "with the reason on the snapshot");
         ok(-d "$cdir/$older", "which really is still there");
+
+        # The names and the latest symlink are moved off a snapshot before it is deleted, so
+        # neither serves a tree halfway through its removal, even when the removal then fails.
+        my $oldest = '2025-12-31T00:00:00Z';
+        make_path("$cdir/$oldest");
+        symlink($older, "$cdir/pinned") or die "symlink: $!\n";
+        unlink("$cdir/last") or die "unlink: $!\n";
+        symlink($older, "$cdir/last") or die "symlink: $!\n";
+        pom_fails(
+            "mirror snapshot remove cleanup-mirror $older",
+            "a removal failing halfway fails",
+            qr/may be left partially removed/,
+        );
+        ok(-d "$cdir/$older", "the snapshot is still there, partially");
+        ok(!-l "$cdir/pinned", "its name was removed before");
+        is(readlink("$cdir/last"), $oldest, "and the latest symlink moved to the older snapshot");
         chmod(0755, "$cdir/$older/dists") or die "chmod: $!\n";
     }
 

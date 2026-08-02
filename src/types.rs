@@ -625,6 +625,156 @@ pub struct SnapshotListSummary {
     pub mirrors: Vec<MirrorSnapshotList>,
 }
 
+const PINNED_NAMES_SCHEMA: Schema = ArraySchema::new(
+    "Names pinned to the snapshot, sorted.",
+    &SNAPSHOT_NAME_SCHEMA,
+)
+.schema();
+
+/// What pruning decided for a single snapshot.
+#[api(
+    properties: {
+        snapshot: { type: Snapshot },
+        names: { schema: PINNED_NAMES_SCHEMA },
+        "cleanup-errors": {
+            schema: CLEANUP_ERRORS_SCHEMA,
+            optional: true,
+        },
+    }
+)]
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct PruneEntry {
+    /// The snapshot this decision applies to.
+    pub snapshot: Snapshot,
+    /// Whether the snapshot was selected for retention rather than removal.
+    pub keep: bool,
+    /// Reason for retaining the snapshot: named, latest-symlink, keep-last, keep-hourly,
+    /// keep-daily, keep-weekly, keep-monthly, or keep-yearly. Omitted if the snapshot was selected
+    /// for removal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Names pinned to this snapshot.
+    pub names: Vec<String>,
+    /// Why a snapshot selected for removal could not be removed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Cleanup steps that failed although the snapshot directory was removed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cleanup_errors: Vec<String>,
+}
+
+const PRUNE_ENTRY_LIST_SCHEMA: Schema = ArraySchema::new(
+    "Per-snapshot prune decisions, newest first.",
+    &PruneEntry::API_SCHEMA,
+)
+.schema();
+
+/// Prune summary of one mirror.
+#[api(
+    properties: {
+        id: { schema: MIRROR_ID_SCHEMA },
+        snapshots: { schema: PRUNE_ENTRY_LIST_SCHEMA },
+    }
+)]
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct MirrorPruneSummary {
+    /// Mirror name.
+    pub id: String,
+    /// Per-snapshot decisions, newest first.
+    pub snapshots: Vec<PruneEntry>,
+    /// Number of snapshots selected for retention.
+    pub kept: u64,
+    /// Number of removed snapshots, or snapshots a dry run would remove. Removals with cleanup
+    /// errors still count toward this total; see ``cleanup-errors``.
+    pub removed: u64,
+}
+
+const MIRROR_PRUNE_LIST_SCHEMA: Schema = ArraySchema::new(
+    "Per-mirror prune summaries, sorted by mirror id.",
+    &MirrorPruneSummary::API_SCHEMA,
+)
+.schema();
+
+/// Prune summary. When garbage collection is requested, ``gc`` reports its outcome, including
+/// failures. Dry runs omit ``gc``.
+#[api(
+    properties: {
+        mirrors: { schema: MIRROR_PRUNE_LIST_SCHEMA },
+        gc: {
+            type: GcSummary,
+            optional: true,
+        },
+    }
+)]
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct PruneSummary {
+    /// Per-mirror prune summaries.
+    pub mirrors: Vec<MirrorPruneSummary>,
+    /// Total number of snapshots selected for retention.
+    pub kept: u64,
+    /// Total number of removed snapshots, or snapshots a dry run would remove.
+    pub removed: u64,
+    /// Whether this was a dry run, in which case nothing was removed.
+    pub dry_run: bool,
+    /// Result of the garbage collection, if one was requested and the run was not a dry run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gc: Option<GcSummary>,
+    /// Number of failed snapshot removals and failed cleanup steps, plus one for every mirror
+    /// that could not be pruned at all. Garbage collection failures are counted in ``gc.errors``.
+    pub errors: u64,
+}
+
+/// Verification summary of one mirror's pool.
+#[api(
+    properties: {
+        id: { schema: MIRROR_ID_SCHEMA },
+    }
+)]
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct PoolVerifySummary {
+    /// Id of the mirror the pool was reached through.
+    pub id: String,
+    /// Base directory of the verified pool.
+    pub base_dir: String,
+    /// Number of pool files that passed verification.
+    pub verified: u64,
+    /// Number of pool files that failed verification.
+    pub failed: u64,
+    /// Total size of the checked pool files in bytes.
+    pub bytes: u64,
+}
+
+const POOL_VERIFY_LIST_SCHEMA: Schema = ArraySchema::new(
+    "Per-pool summaries; a pool shared by multiple mirrors is verified and listed once.",
+    &PoolVerifySummary::API_SCHEMA,
+)
+.schema();
+
+/// Pool verification summary.
+#[api(
+    properties: {
+        pools: { schema: POOL_VERIFY_LIST_SCHEMA },
+    }
+)]
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct VerifySummary {
+    /// Per-pool verification summaries.
+    pub pools: Vec<PoolVerifySummary>,
+    /// Total number of pool files that passed verification.
+    pub verified: u64,
+    /// Total number of pool files that failed verification.
+    pub failed: u64,
+    /// Total size of the checked pool files in bytes.
+    pub bytes: u64,
+    /// Number of pools that could not be verified.
+    pub errors: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::PROXMOX_SUBSCRIPTION_KEY_REGEX;

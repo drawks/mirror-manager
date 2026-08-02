@@ -252,7 +252,7 @@ impl Pool {
         } else {
             "checking"
         };
-        println!("{label} {total} pool files..");
+        eprintln!("{label} {total} pool files..");
 
         let mut verified = 0usize;
         let mut errors = 0usize;
@@ -263,7 +263,7 @@ impl Pool {
             let _locked = self.lock_shared()?;
             let paths = self.get_checksum_paths(checksums)?;
             let Some(path) = paths.iter().find(|p| p.exists()) else {
-                println!("skipping {paths:?} - removed by a concurrent operation");
+                eprintln!("skipping {paths:?} - removed by a concurrent operation");
                 continue;
             };
 
@@ -304,7 +304,7 @@ impl Pool {
             }
 
             if (verified + errors).is_multiple_of(progress_modulo) {
-                println!("Progress: {}/{total} files checked..", verified + errors);
+                eprintln!("Progress: {}/{total} files checked..", verified + errors);
             }
         }
 
