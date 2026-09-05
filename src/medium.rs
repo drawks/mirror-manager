@@ -18,7 +18,7 @@ use crate::mirror::pool;
 use crate::pool::Pool;
 use crate::types::{Diff, SNAPSHOT_REGEX, Snapshot};
 
-pub const MIRROR_STATE_FILE: &'static str = ".mirror-state";
+pub const MIRROR_STATE_FILE: &str = ".mirror-state";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -305,10 +305,10 @@ pub fn sync(
 ) -> Result<(), Error> {
     println!(
         "Syncing {} mirrors {:?} to medium '{}' ({:?})",
-        &medium.mirrors.len(),
-        &medium.mirrors,
-        &medium.id,
-        &medium.mountpoint
+        medium.mirrors.len(),
+        medium.mirrors,
+        medium.id,
+        medium.mountpoint
     );
 
     if mirrors.len() != medium.mirrors.len() {
@@ -345,7 +345,7 @@ pub fn sync(
     println!("Sync timestamp: {}", epoch_to_rfc3339_utc(state.last_sync)?);
 
     let mirror_state = get_mirror_state(medium, &state);
-    println!("Previously synced mirrors: {:?}", &mirror_state.synced);
+    println!("Previously synced mirrors: {:?}", mirror_state.synced);
 
     let pools: HashMap<String, String> =
         state

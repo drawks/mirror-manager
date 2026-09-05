@@ -526,19 +526,19 @@ fn fetch_binary_packages(
         let mut skip_bytes = 0usize;
 
         for package in references.files {
-            if let Some(sections) = &config.skip.skip_sections {
-                if sections.iter().any(|section| {
+            if let Some(sections) = &config.skip.skip_sections
+                && sections.iter().any(|section| {
                     package.section == *section
                         || package.section == format!("{component}/{section}")
-                }) {
-                    println!(
-                        "\tskipping {} - {}b (section '{}')",
-                        package.package, package.size, package.section
-                    );
-                    skip_count += 1;
-                    skip_bytes += package.size;
-                    continue;
-                }
+                })
+            {
+                println!(
+                    "\tskipping {} - {}b (section '{}')",
+                    package.package, package.size, package.section
+                );
+                skip_count += 1;
+                skip_bytes += package.size;
+                continue;
             }
             if let Some(skipped_package_globs) = &skipped_package_globs {
                 let matches = skipped_package_globs.matches(&package.package);
@@ -598,7 +598,10 @@ fn fetch_binary_packages(
                 }
             }
 
-            if fetch_progress.file_count() % (max(total_files / 100, 1)) == 0 {
+            if fetch_progress
+                .file_count()
+                .is_multiple_of(max(total_files / 100, 1))
+            {
                 println!("\tProgress: {fetch_progress}");
             }
         }
@@ -641,21 +644,21 @@ fn fetch_source_packages(
         let mut skip_count = 0usize;
         let mut skip_bytes = 0usize;
         for package in references.source_packages {
-            if let Some(sections) = &config.skip.skip_sections {
-                if sections.iter().any(|section| {
+            if let Some(sections) = &config.skip.skip_sections
+                && sections.iter().any(|section| {
                     package.section.as_ref() == Some(section)
                         || package.section == Some(format!("{component}/{section}"))
-                }) {
-                    println!(
-                        "\tskipping {} - {}b (section '{}')",
-                        package.package,
-                        package.size(),
-                        package.section.as_ref().unwrap(),
-                    );
-                    skip_count += 1;
-                    skip_bytes += package.size();
-                    continue;
-                }
+                })
+            {
+                println!(
+                    "\tskipping {} - {}b (section '{}')",
+                    package.package,
+                    package.size(),
+                    package.section.as_ref().unwrap(),
+                );
+                skip_count += 1;
+                skip_bytes += package.size();
+                continue;
             }
             if let Some(skipped_package_globs) = &skipped_package_globs {
                 let matches = skipped_package_globs.matches(&package.package);
@@ -718,7 +721,10 @@ fn fetch_source_packages(
                     }
                 }
 
-                if fetch_progress.file_count() % (max(total_source_packages / 100, 1)) == 0 {
+                if fetch_progress
+                    .file_count()
+                    .is_multiple_of(max(total_source_packages / 100, 1))
+                {
                     println!("\tProgress: {fetch_progress}");
                 }
             }

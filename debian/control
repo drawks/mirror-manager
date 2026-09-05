@@ -43,7 +43,7 @@ Build-Depends: bash-completion,
                patchelf,
                python3-sphinx,
                rsync,
-               rustc:native (>= 1.85),
+               rustc:native (>= 1.90),
                texlive-fonts-recommended,
                texlive-xetex,
 Maintainer: Proxmox Support Team <support@proxmox.com>

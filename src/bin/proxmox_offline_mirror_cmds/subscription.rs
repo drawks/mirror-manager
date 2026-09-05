@@ -64,23 +64,23 @@ impl TryFrom<SubscriptionKey> for DecodedSubscriptionKey {
         let info = value.info()?;
 
         if let Some(mut info) = info {
-            if let Some(key) = info.key.as_ref() {
-                if key != &value.key {
-                    bail!(
-                        "key '{}' doesn't match subscription info key '{}'",
-                        value.key,
-                        key
-                    )
-                }
+            if let Some(key) = info.key.as_ref()
+                && key != &value.key
+            {
+                bail!(
+                    "key '{}' doesn't match subscription info key '{}'",
+                    value.key,
+                    key
+                )
             }
-            if let Some(serverid) = info.serverid.as_ref() {
-                if serverid != &value.server_id {
-                    bail!(
-                        "server ID '{}' doesn't match subscription info key '{}'",
-                        value.server_id,
-                        serverid
-                    )
-                }
+            if let Some(serverid) = info.serverid.as_ref()
+                && serverid != &value.server_id
+            {
+                bail!(
+                    "server ID '{}' doesn't match subscription info key '{}'",
+                    value.server_id,
+                    serverid
+                )
             }
 
             let signed = info.is_signed();
@@ -480,7 +480,7 @@ pub async fn refresh_keys(config: Option<String>, key: Option<String>) -> Result
             Some(key) => {
                 eprintln!(
                     "Refreshed subscription info - key: {}, status: {}, message: {}",
-                    &key,
+                    key,
                     info.status,
                     info.message.as_ref().unwrap_or(&"-".to_string())
                 );

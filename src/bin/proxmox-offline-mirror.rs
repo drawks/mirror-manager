@@ -633,7 +633,7 @@ fn action_add_medium(config: &SectionConfigData) -> Result<MediaConfig, Error> {
             }
             Action::SelectAllMirrors => {
                 selected_mirrors.extend_from_slice(&available_mirrors);
-                available_mirrors.truncate(0);
+                available_mirrors.clear();
             }
             Action::DeselectMirror => {
                 if selected_mirrors.is_empty() {
@@ -654,7 +654,7 @@ fn action_add_medium(config: &SectionConfigData) -> Result<MediaConfig, Error> {
             }
             Action::DeselectAllMirrors => {
                 available_mirrors.extend_from_slice(&selected_mirrors);
-                selected_mirrors.truncate(0);
+                selected_mirrors.clear();
             }
             Action::Proceed => {
                 break;
