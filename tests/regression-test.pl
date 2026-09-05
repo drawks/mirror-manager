@@ -247,6 +247,20 @@ subtest "garbage collection" => sub {
     $out = pom_ok("mirror gc test-mirror");
     like($out, qr/Removing/, "gc reports removing the orphan");
     ok(!-e $orphan, "gc collected the orphaned pool file");
+
+    # A scheduled collection over all mirrors has to fail when one pool could not be collected,
+    # or nobody ever learns about it. A pool file whose name is the right length but not hex
+    # makes the pool scan fail.
+    my $bogus = "$base/.pool/sha256/" . ('z' x 64);
+    open($fh, '>', $bogus) or die "open $bogus: $!\n";
+    close($fh);
+    pom_fails(
+        "mirror gc",
+        "the all-mirrors collection fails when a pool cannot be collected",
+        qr/failed to collect 1 pool\(s\)/,
+    );
+    unlink($bogus) or die "unlink $bogus: $!\n";
+    pom_ok("mirror gc");
 };
 
 subtest "a mirror without its link directory is restored" => sub {

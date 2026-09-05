@@ -301,13 +301,13 @@ async fn garbage_collect(
 
     let (config, _digest) = proxmox_offline_mirror::config::config(&config)?;
 
+    let mut error_count = 0;
     let (count, size) = if let Some(id) = id {
         let config: MirrorConfig = config.lookup("mirror", &id)?;
         mirror::gc(&config)?
     } else {
         let mut total_count = 0;
         let mut total_size = 0;
-        let mut error_count = 0;
         let mut base_dirs = HashSet::new();
 
         for mirror_config in config.convert_to_typed_array::<MirrorConfig>("mirror")? {
@@ -341,6 +341,11 @@ async fn garbage_collect(
     };
 
     println!("Removed {} files totalling {}b", count, size);
+
+    // Report first, fail afterwards: a scheduled run has to notice a pool it could not collect.
+    if error_count > 0 {
+        bail!("failed to collect {error_count} pool(s)");
+    }
 
     Ok(())
 }
