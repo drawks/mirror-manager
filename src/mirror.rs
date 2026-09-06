@@ -1,6 +1,7 @@
 use std::cmp::max;
 use std::collections::HashMap;
 use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Error, bail, format_err};
@@ -32,6 +33,146 @@ use crate::helpers;
 
 pub(crate) fn mirror_dir(config: &MirrorConfig) -> PathBuf {
     PathBuf::from(&config.base_dir).join(&config.id)
+}
+
+/// How long to wait for the per-mirror lock before giving up. A snapshot creation holds it for
+/// its whole run, so waiting for it to finish is pointless - report the conflict instead.
+const MIRROR_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A mirror's configuration entry together with its held lifecycle lock.
+///
+/// Every operation that changes which snapshots a mirror has, or what its symlinks mean, works
+/// from one of these instead of from a bare [`MirrorConfig`]: creation, removal, naming and
+/// unnaming, removing the whole mirror, and the lifecycle fields of a configuration update. They
+/// all read the mirror configuration and the set of names to decide what to do, so two of them
+/// running at once could act on a state that the other has already replaced. The lock is taken
+/// before any pool lock, and the entry carried here is the one to decide from: it was read while
+/// the lock was held, so no configuration update can have replaced it since.
+///
+/// The pool lock cannot fill this role: it is taken per file operation, not for a whole run, so
+/// two creations started in the same second derive the same temporary directory name and write
+/// into each other's tree, a slow creation finishing after a faster later one moves the
+/// latest-symlink back to its older snapshot, and a removal that read the configuration before a
+/// rename of the latest-symlink deletes the renamed symlink as if it were an ordinary name.
+///
+/// Snapshot creation holds the lock for its whole run, so the other operations are refused while
+/// one is running for the same mirror rather than queuing behind it. Dropping this releases it.
+///
+/// The lock file sits in the base directory next to the mirror directory, not inside it, so
+/// neither the pool scan nor a snapshot listing ever sees it. It stays behind when the mirror is
+/// removed: deleting it could pull the lock from under an operation that opened the file just
+/// before, and an empty hidden file in the base directory is harmless.
+pub struct LockedMirror {
+    config: MirrorConfig,
+    _lock: std::fs::File,
+}
+
+impl LockedMirror {
+    /// Lock the mirror `config` describes and work from that entry as it is.
+    ///
+    /// For callers that hold the configuration lock, under which the entry cannot change.
+    /// Operations that decide over the mirror's symlinks go through [`lock_mirror`], which reads
+    /// the entry under the lock it takes.
+    pub fn from_entry(config: MirrorConfig) -> Result<Self, Error> {
+        let base = PathBuf::from(&config.base_dir);
+        if !base.is_dir() {
+            bail!("mirror base directory {base:?} does not exist");
+        }
+        let path = base.join(format!(".{}.lck", config.id));
+        // Opened separately from the locking, so that only running into the timeout is reported
+        // as a conflict, and a lock file that cannot be created at all says so.
+        let mut lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o644)
+            .open(&path)
+            .map_err(|err| {
+                format_err!(
+                    "cannot open lock file {path:?} of mirror '{}' - {err}",
+                    config.id
+                )
+            })?;
+        // the timeout interrupts the wait with a signal, anything else is a different problem
+        proxmox_sys::fs::lock_file(&mut lock, true, Some(MIRROR_LOCK_TIMEOUT)).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                format_err!(
+                    "cannot lock mirror '{}', another snapshot operation is probably still running",
+                    config.id
+                )
+            } else {
+                format_err!("cannot lock mirror '{}' - {err}", config.id)
+            }
+        })?;
+        Ok(Self {
+            config,
+            _lock: lock,
+        })
+    }
+
+    /// The configuration entry this lock was taken for.
+    pub fn config(&self) -> &MirrorConfig {
+        &self.config
+    }
+}
+
+impl std::ops::Deref for LockedMirror {
+    type Target = MirrorConfig;
+
+    fn deref(&self) -> &MirrorConfig {
+        &self.config
+    }
+}
+
+/// Take the lifecycle lock of mirror `id` and read its configuration entry under it.
+///
+/// The lock file lives below the base directory, so the entry has to be read once to find it.
+/// A configuration update may land between that read and the lock, which is why the entry is
+/// read again once the lock is held: the lifecycle fields cannot change any more at that point,
+/// as an update of those takes this very lock. If the update moved the base directory, the lock
+/// taken belongs to the old location and the lookup starts over.
+pub fn lock_mirror(config_path: &str, id: &str) -> Result<LockedMirror, Error> {
+    let lookup = || -> Result<MirrorConfig, Error> {
+        let (config, _digest) = crate::config::config(config_path)?;
+        config.lookup("mirror", id)
+    };
+    let mut entry = lookup()?;
+    // bounded: a base directory that moves on every attempt is not something to wait out
+    for _ in 0..3 {
+        let locked = LockedMirror::from_entry(entry)?;
+        let current = lookup()?;
+        if current.base_dir == locked.base_dir {
+            return Ok(LockedMirror {
+                config: current,
+                _lock: locked._lock,
+            });
+        }
+        entry = current;
+    }
+    bail!("cannot lock mirror '{id}', its base directory keeps changing");
+}
+
+/// A mirror as an operation gets at it: under its lifecycle lock for a real run, or as a plain
+/// configuration entry for a dry run, which decides but changes nothing and so needs no lock.
+pub enum MirrorAccess {
+    Locked(LockedMirror),
+    DryRun(MirrorConfig),
+}
+
+impl MirrorAccess {
+    /// The configuration entry the operation works from.
+    pub fn config(&self) -> &MirrorConfig {
+        match self {
+            MirrorAccess::Locked(mirror) => mirror.config(),
+            MirrorAccess::DryRun(config) => config,
+        }
+    }
+
+    /// Whether the operation only decides, without changing the mirror.
+    pub fn is_dry_run(&self) -> bool {
+        matches!(self, MirrorAccess::DryRun(_))
+    }
 }
 
 pub(crate) fn pool(config: &MirrorConfig) -> Result<Pool, Error> {
@@ -467,9 +608,13 @@ pub fn init(config: &MirrorConfig) -> Result<(), Error> {
 }
 
 /// Destroy a mirror (by destroying the corresponding pool's link dir followed by GC).
-pub fn destroy(config: &MirrorConfig) -> Result<(), Error> {
-    restore_link_dir(config)?;
-    let pool: Pool = pool(config)?;
+///
+/// This removes every snapshot at once, so it must not run while a creation or removal is working
+/// on the same mirror, which the lifecycle lock rules out. `config mirror remove` holds that lock
+/// for the whole operation, which covers the configuration entry as well.
+pub fn destroy(mirror: &LockedMirror) -> Result<(), Error> {
+    restore_link_dir(mirror)?;
+    let pool: Pool = pool(mirror)?;
     pool.lock()?.destroy()?;
 
     Ok(())
@@ -789,13 +934,20 @@ pub struct CreateSnapshotOptions<'a> {
 /// directory at the end. In case of error, leftover `XXX.tmp` directories at the top level of
 /// `base_dir` can be safely removed once the next snapshot was successfully created, as they only
 /// contain hardlinks.
+///
+/// An error means no snapshot was created: the last steps, naming the snapshot and updating the
+/// latest-symlink, undo the rename again if they fail. A real run needs the mirror's lifecycle
+/// lock for its whole duration, including that finalization, so only one creation per mirror
+/// runs at a time. A dry run writes to the pool but never touches the mirror directory, so it
+/// gets by without the lock, and blocking it behind a hours-long real run would be unhelpful.
 pub fn create_snapshot(
-    config: MirrorConfig,
+    mirror: &MirrorAccess,
     snapshot: &Snapshot,
     subscription: Option<SubscriptionKey>,
-    dry_run: bool,
     options: CreateSnapshotOptions<'_>,
 ) -> Result<(), Error> {
+    let dry_run = mirror.is_dry_run();
+    let config = mirror.config();
     let CreateSnapshotOptions {
         name: snapshot_name,
         latest_symlink,
@@ -814,7 +966,7 @@ pub fn create_snapshot(
         ),
         (_, configured) => configured.map(str::to_owned),
     };
-    let symlink_mirror_dir = mirror_dir(&config);
+    let symlink_mirror_dir = mirror_dir(config);
     let snapshot_name = snapshot_name.map(str::to_owned);
 
     // Validate snapshot name up-front so that we fail before doing any work. The EEXIST-safe
@@ -869,9 +1021,9 @@ pub fn create_snapshot(
     };
 
     if !dry_run {
-        restore_link_dir(&config)?;
+        restore_link_dir(config)?;
     }
-    let mut config: ParsedMirrorConfig = config.try_into()?;
+    let mut config: ParsedMirrorConfig = config.clone().try_into()?;
     config.auth = auth;
 
     let prefix = format!("{snapshot}.tmp");
@@ -1205,19 +1357,19 @@ pub fn create_snapshot(
 
 /// Remove a snapshot by removing the corresponding snapshot directory. To actually free up space,
 /// a garbage collection needs to be run afterwards.
-pub fn remove_snapshot(config: &MirrorConfig, snapshot: &Snapshot) -> Result<(), Error> {
-    let pool: Pool = pool(config)?;
+pub fn remove_snapshot(mirror: &LockedMirror, snapshot: &Snapshot) -> Result<(), Error> {
+    let pool: Pool = pool(mirror)?;
     let path = pool.get_path(Path::new(&snapshot.to_string()))?;
 
-    // Exclusive, and held across the name cleanup, the latest-symlink fixup and the removal: a
-    // snapshot creation or a naming running alongside must not find the mirror half-way through.
+    // Exclusive, so that a diff, which reads snapshots under the pool lock, cannot read this one
+    // while it goes.
     let locked = pool.lock()?;
 
     // Move the names and the latest symlink off the snapshot first, so that neither serves a
     // tree that is being deleted. The names are listed under the lock, so that one assigned
     // before the lock was taken is not missed.
-    let names = list_snapshot_names(config)?;
-    let dir = mirror_dir(config);
+    let names = list_snapshot_names(mirror)?;
+    let dir = mirror_dir(mirror);
     for (name, target) in names {
         if target == *snapshot {
             match std::fs::remove_file(dir.join(&name)) {
@@ -1226,7 +1378,7 @@ pub fn remove_snapshot(config: &MirrorConfig, snapshot: &Snapshot) -> Result<(),
             }
         }
     }
-    fixup_latest_symlink_for_removal(config, snapshot)?;
+    fixup_latest_symlink_for_removal(mirror, snapshot)?;
 
     locked.remove_dir(&path)?;
     drop(locked);

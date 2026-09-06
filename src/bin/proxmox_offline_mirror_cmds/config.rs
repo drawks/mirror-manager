@@ -36,6 +36,14 @@ pub fn get_config_path() -> String {
     })
 }
 
+/// Whether the base directory of a mirror exists and is writable, which every snapshot operation
+/// needs. Where it is not, none can be running, so there is nothing to serialize the lifecycle
+/// lock against, and its file could not even be created.
+fn base_dir_writable(base_dir: &str) -> bool {
+    let base_dir = Path::new(base_dir);
+    base_dir.is_dir() && nix::unistd::access(base_dir, nix::unistd::AccessFlags::W_OK).is_ok()
+}
+
 pub const LIST_MIRRORS_RETURN_TYPE: ReturnType = ReturnType {
     optional: false,
     schema: &ArraySchema::new("Returns the list of mirrors.", &MirrorConfig::API_SCHEMA).schema(),
@@ -181,19 +189,36 @@ async fn remove_mirror(id: String, remove_data: bool, _param: Value) -> Result<V
 
     // TODO (optionally?) remove media entries?
     let (mut section_config, _digest) = proxmox_offline_mirror::config::config(&config_file)?;
-    match section_config.lookup::<MirrorConfig>("mirror", &id) {
-        Ok(config) => {
-            if remove_data {
-                mirror::destroy(&config)?;
-            }
+    let config: MirrorConfig = match section_config.lookup("mirror", &id) {
+        Ok(config) => config,
+        Err(_) => param_bail!("id", "mirror config entry '{}' does not exist!", id),
+    };
 
-            section_config.sections.remove(&id);
+    // Removing a mirror changes what it has more thoroughly than anything else, so it takes the
+    // lifecycle lock like the rest, and holds it until the entry is gone from the configuration
+    // as well: an operation started in between would otherwise still find the entry and work on
+    // a mirror whose data is already destroyed. A base directory that is already gone has
+    // nothing left to serialize against, and nothing to destroy either. Neither has one that is
+    // not writable, where no snapshot operation can run, and where the lock file could not even
+    // be created: dropping just the entry then works as it always did.
+    let base_dir = Path::new(&config.base_dir);
+    let _mirror_lock = if base_dir.is_dir() && (remove_data || base_dir_writable(&config.base_dir))
+    {
+        let mirror = mirror::LockedMirror::from_entry(config)?;
+        if remove_data {
+            mirror::destroy(&mirror)?;
         }
-        _ => {
-            param_bail!("id", "mirror config entry '{}' does not exist!", id);
-        }
-    }
+        Some(mirror)
+    } else if remove_data {
+        bail!(
+            "cannot remove the data of mirror '{id}', its base directory '{}' does not exist",
+            config.base_dir
+        );
+    } else {
+        None
+    };
 
+    section_config.sections.remove(&id);
     proxmox_offline_mirror::config::save_config(&config_file, &section_config)?;
 
     Ok(Value::Null)
@@ -268,52 +293,66 @@ pub fn update_mirror(update: MirrorConfigUpdater, id: String) -> Result<(), Erro
         data.latest_symlink_name = Some(latest_symlink_name);
     }
     let new_name = data.get_latest_symlink_name().map(str::to_owned);
+    let symlink_change = new_name != old_name;
+    let base_dir_change = data.base_dir != old_config.base_dir;
 
-    if new_name != old_name {
-        if data.base_dir != old_config.base_dir {
-            bail!(
-                "cannot change base-dir and the latest-symlink settings in one update, as moving \
-                 the symlink depends on whether the snapshots were moved already. Change base-dir \
-                 first, then the latest-symlink settings."
-            );
-        }
-
-        // Check everything that could make the new name unusable before storing it, otherwise
-        // a rejected name would be saved and break every following snapshot creation.
-        if let Some(new) = new_name.as_deref() {
-            // Refuse to claim a name that is pinned to a snapshot: the auto-maintained symlink
-            // would silently repoint it on the next snapshot creation, and the transition
-            // below would delete it outright. Keyed off the effective new name rather than off
-            // the passed argument, so re-enabling the feature cannot claim a name pinned while
-            // it was off. Listed against the pre-update config, so the name being moved away
-            // from stays excluded and re-setting the current name remains a no-op.
-            if snapshot_name::list_snapshot_names(&old_config)?.contains_key(new) {
-                bail!(
-                    "cannot use snapshot name '{new}' as latest-symlink-name - remove the name \
-                     first with 'mirror snapshot unname'"
-                );
-            }
-            snapshot_name::check_latest_symlink_usable(&old_config, new)?;
-        }
-
-        // Change the symlink before storing the configuration, and undo that if storing fails.
-        // The other order leaves the old symlink behind whenever changing it fails, under a name
-        // the stored configuration no longer maintains, where nothing updates it any more.
-        config.set_data(&id, "mirror", &data)?;
-        let change = change_latest_symlink(&old_config, old_name.as_deref(), new_name.as_deref())?;
-        if let Err(err) = proxmox_offline_mirror::config::save_config(&config_file, &config) {
-            if let Err(undo) = change.revert(&old_config) {
-                bail!("{err}, and restoring the latest symlink failed as well - {undo}");
-            }
-            return Err(err);
-        }
-        change.report();
-
-        return Ok(());
+    if symlink_change && base_dir_change {
+        bail!(
+            "cannot change base-dir and the latest-symlink settings in one update, as moving the \
+             symlink depends on whether the snapshots were moved already. Change base-dir first, \
+             then the latest-symlink settings."
+        );
     }
 
+    // Both of these are lifecycle changes, so they take the lifecycle lock of the mirror as it
+    // is stored now. The symlink one for the obvious reason, a snapshot creation maintains that
+    // very symlink at the end of its run. The base directory one because the lock file lives
+    // below the base directory: moving it moves the lock itself, and an operation still running
+    // under the old one would become invisible to everything started afterwards. A base
+    // directory that is already gone, or not writable, has nothing left to serialize against,
+    // the same exceptions `config mirror remove` makes.
+    let _mirror_lock =
+        if (symlink_change || base_dir_change) && base_dir_writable(&old_config.base_dir) {
+            Some(mirror::LockedMirror::from_entry(old_config.clone())?)
+        } else {
+            None
+        };
+
+    // Check everything that could make the new name unusable before storing it, otherwise a
+    // rejected name would be saved and break every following snapshot creation.
+    if symlink_change && let Some(new) = new_name.as_deref() {
+        // Refuse to claim a name that is pinned to a snapshot: the auto-maintained symlink
+        // would silently repoint it on the next snapshot creation, and the transition below
+        // would delete it outright. Keyed off the effective new name rather than off the passed
+        // argument, so re-enabling the feature cannot claim a name pinned while it was off.
+        // Listed against the pre-update config, so the name being moved away from stays
+        // excluded and re-setting the current name remains a no-op.
+        if snapshot_name::list_snapshot_names(&old_config)?.contains_key(new) {
+            bail!(
+                "cannot use snapshot name '{new}' as latest-symlink-name - remove the name \
+                 first with 'mirror snapshot unname'"
+            );
+        }
+        snapshot_name::check_latest_symlink_usable(&old_config, new)?;
+    }
+
+    // Change the symlink before storing the configuration, and undo that if storing fails. The
+    // other order leaves the old symlink behind whenever changing it fails, under a name the
+    // stored configuration no longer maintains, where nothing updates it any more.
     config.set_data(&id, "mirror", &data)?;
-    proxmox_offline_mirror::config::save_config(&config_file, &config)?;
+    let change = if symlink_change {
+        change_latest_symlink(&old_config, old_name.as_deref(), new_name.as_deref())?
+    } else {
+        SymlinkChange::Unchanged
+    };
+
+    if let Err(err) = proxmox_offline_mirror::config::save_config(&config_file, &config) {
+        if let Err(undo) = change.revert(&old_config) {
+            bail!("{err}, and restoring the latest symlink failed as well - {undo}");
+        }
+        return Err(err);
+    }
+    change.report();
 
     Ok(())
 }

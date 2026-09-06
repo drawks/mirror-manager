@@ -57,6 +57,16 @@ To create the first (and subsequent) snapshots, the following command can be use
   snapshot can take both time and require significant disk space. This is especially true for the
   initial snapshot, as subsequent ones will re-use unchanged package files and indices.
 
+Only one snapshot creation per mirror can run at a time. A second creation waits up to five
+seconds for the first to finish. If the first is still running, the second fails. Snapshots of
+different mirrors can be created in parallel, even when they share a base directory.
+
+The same lock protects other operations that change a mirror's snapshots or symlinks: removing,
+naming, and unnaming snapshots; removing the mirror; and changing its base directory or
+latest-symlink settings. These operations also wait up to five seconds for the lock, then fail if
+the mirror is still busy. Since snapshot creation can take hours, schedule operations for the same
+mirror so they do not overlap.
+
 Latest Snapshot Symlink
 -----------------------
 

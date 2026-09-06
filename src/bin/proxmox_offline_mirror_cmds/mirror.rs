@@ -14,6 +14,7 @@ use proxmox_subscription::SubscriptionStatus;
 
 use proxmox_offline_mirror::config::{MirrorConfig, SubscriptionKey};
 use proxmox_offline_mirror::mirror;
+use proxmox_offline_mirror::mirror::MirrorAccess;
 use proxmox_offline_mirror::snapshot_name;
 use proxmox_offline_mirror::types::{
     LatestSymlinkEntry, MIRROR_ID_SCHEMA, MirrorSnapshotList, SNAPSHOT_NAME_SCHEMA, Snapshot,
@@ -21,6 +22,23 @@ use proxmox_offline_mirror::types::{
 };
 
 use super::get_config_path;
+
+/// Get at mirror `id` for a snapshot operation: locked for a real run, a plain read for a dry
+/// run. Returns the whole configuration as well, for looking up the subscription key.
+fn open_mirror(
+    config_path: &str,
+    id: &str,
+    dry_run: bool,
+) -> Result<(MirrorAccess, SectionConfigData), Error> {
+    if dry_run {
+        let (section_config, _digest) = proxmox_offline_mirror::config::config(config_path)?;
+        let config: MirrorConfig = section_config.lookup("mirror", id)?;
+        return Ok((MirrorAccess::DryRun(config), section_config));
+    }
+    let mirror = mirror::lock_mirror(config_path, id)?;
+    let (section_config, _digest) = proxmox_offline_mirror::config::config(config_path)?;
+    Ok((MirrorAccess::Locked(mirror), section_config))
+}
 
 fn get_subscription_key(
     config: &SectionConfigData,
@@ -89,18 +107,15 @@ async fn create_snapshot(
     name: Option<String>,
     _param: Value,
 ) -> Result<(), Error> {
-    let config = get_config_path();
+    let config_path = get_config_path();
 
-    let (section_config, _digest) = proxmox_offline_mirror::config::config(&config)?;
-    let config: MirrorConfig = section_config.lookup("mirror", &id)?;
-
-    let subscription = get_subscription_key(&section_config, &config)?;
+    let (mirror, section_config) = open_mirror(&config_path, &id, dry_run)?;
+    let subscription = get_subscription_key(&section_config, mirror.config())?;
 
     proxmox_offline_mirror::mirror::create_snapshot(
-        config,
+        &mirror,
         &Snapshot::now(),
         subscription,
-        dry_run,
         proxmox_offline_mirror::mirror::CreateSnapshotOptions {
             name: name.as_deref(),
             latest_symlink,
@@ -134,17 +149,31 @@ async fn create_snapshots(
     latest_symlink: Option<bool>,
     _param: Value,
 ) -> Result<(), Error> {
-    let config = get_config_path();
+    let config_path = get_config_path();
 
-    let (section_config, _digest) = proxmox_offline_mirror::config::config(&config)?;
-    let mirrors: Vec<MirrorConfig> = section_config.convert_to_typed_array("mirror")?;
+    let (section_config, _digest) = proxmox_offline_mirror::config::config(&config_path)?;
+    let mirror_ids: Vec<String> = section_config
+        .convert_to_typed_array::<MirrorConfig>("mirror")?
+        .into_iter()
+        .map(|mirror| mirror.id)
+        .collect();
 
     let mut results = HashMap::new();
 
-    for mirror in mirrors {
-        let mirror_id = mirror.id.clone();
+    for mirror_id in mirror_ids {
+        // Read the entry per mirror rather than keeping the array loaded at the start: this
+        // loop runs for as long as all the fetches take, so a configuration change made in
+        // between must not be missed for a mirror that is only reached hours later.
         println!("\nCREATING SNAPSHOT FOR '{mirror_id}'..");
-        let subscription = match get_subscription_key(&section_config, &mirror) {
+        let (mirror, section_config) = match open_mirror(&config_path, &mirror_id, dry_run) {
+            Ok(opened) => opened,
+            Err(err) => {
+                eprintln!("Skipping mirror '{mirror_id}' - {err}");
+                results.insert(mirror_id, Err(err));
+                continue;
+            }
+        };
+        let subscription = match get_subscription_key(&section_config, mirror.config()) {
             Ok(opt_key) => opt_key,
             Err(err) => {
                 eprintln!("Skipping mirror '{mirror_id}' - {err}");
@@ -153,10 +182,9 @@ async fn create_snapshots(
             }
         };
         let res = proxmox_offline_mirror::mirror::create_snapshot(
-            mirror,
+            &mirror,
             &Snapshot::now(),
             subscription,
-            dry_run,
             proxmox_offline_mirror::mirror::CreateSnapshotOptions {
                 name: None,
                 latest_symlink,
@@ -316,11 +344,10 @@ async fn list_snapshots(id: Option<String>, param: Value) -> Result<(), Error> {
  )]
 /// Remove a snapshot from a mirror. Its data is only freed by a garbage collection.
 async fn remove_snapshot(id: String, snapshot: Snapshot, _param: Value) -> Result<(), Error> {
-    let config = get_config_path();
+    let config_path = get_config_path();
 
-    let (config, _digest) = proxmox_offline_mirror::config::config(&config)?;
-    let config: MirrorConfig = config.lookup("mirror", &id)?;
-    mirror::remove_snapshot(&config, &snapshot)?;
+    let mirror = mirror::lock_mirror(&config_path, &id)?;
+    mirror::remove_snapshot(&mirror, &snapshot)?;
 
     Ok(())
 }
@@ -476,11 +503,10 @@ async fn name_snapshot(
     name: String,
     _param: Value,
 ) -> Result<(), Error> {
-    let config = get_config_path();
+    let config_path = get_config_path();
 
-    let (config, _digest) = proxmox_offline_mirror::config::config(&config)?;
-    let config: MirrorConfig = config.lookup("mirror", &id)?;
-    snapshot_name::name_snapshot(&config, &snapshot, &name)?;
+    let mirror = mirror::lock_mirror(&config_path, &id)?;
+    snapshot_name::name_snapshot(&mirror, &snapshot, &name)?;
     println!("Named snapshot '{snapshot}' as '{name}'");
 
     Ok(())
@@ -500,11 +526,10 @@ async fn name_snapshot(
  )]
 /// Remove a snapshot name (does not remove the snapshot data).
 async fn unname_snapshot(id: String, name: String, _param: Value) -> Result<(), Error> {
-    let config = get_config_path();
+    let config_path = get_config_path();
 
-    let (config, _digest) = proxmox_offline_mirror::config::config(&config)?;
-    let config: MirrorConfig = config.lookup("mirror", &id)?;
-    snapshot_name::unname_snapshot(&config, &name)?;
+    let mirror = mirror::lock_mirror(&config_path, &id)?;
+    snapshot_name::unname_snapshot(&mirror, &name)?;
     println!("Removed snapshot name '{name}'");
 
     Ok(())

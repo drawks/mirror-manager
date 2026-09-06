@@ -9,7 +9,7 @@ use std::path::Path;
 use anyhow::{Error, bail, format_err};
 
 use crate::config::MirrorConfig;
-use crate::mirror::{list_snapshots, mirror_dir, pool};
+use crate::mirror::{LockedMirror, list_snapshots, mirror_dir, pool};
 use crate::types::{PROXMOX_SAFE_ID_REGEX, Snapshot};
 
 /// Reject symlink names that could escape the mirror dir or contain path separators.
@@ -285,19 +285,22 @@ pub fn list_snapshot_names(config: &MirrorConfig) -> Result<HashMap<String, Snap
 }
 
 /// Assign a name to a snapshot by creating a symlink.
-pub fn name_snapshot(config: &MirrorConfig, snapshot: &Snapshot, name: &str) -> Result<(), Error> {
-    if let Some(latest_name) = config.get_latest_symlink_name()
+///
+/// Needs the lifecycle lock, as the collision check reads the configured latest-symlink name,
+/// which a configuration update may be replacing.
+pub fn name_snapshot(mirror: &LockedMirror, snapshot: &Snapshot, name: &str) -> Result<(), Error> {
+    if let Some(latest_name) = mirror.get_latest_symlink_name()
         && name == latest_name
     {
         bail!("snapshot name '{name}' collides with the latest-symlink name");
     }
 
-    // The pool lock so naming cannot interleave with `remove_snapshot`, whose name cleanup is
-    // based on a listing taken under that lock.
-    let pool = pool(config)?;
+    // The pool lock on top, so naming cannot interleave with `remove_snapshot`, whose name
+    // cleanup is based on a listing taken under that lock.
+    let pool = pool(mirror)?;
     let _lock = pool.lock()?;
 
-    let dir = mirror_dir(config);
+    let dir = mirror_dir(mirror);
     let snapshot_path = dir.join(snapshot.to_string());
     if !snapshot_path.is_dir() {
         bail!("snapshot '{snapshot}' does not exist");
@@ -307,20 +310,22 @@ pub fn name_snapshot(config: &MirrorConfig, snapshot: &Snapshot, name: &str) -> 
 }
 
 /// Remove a snapshot name (symlink only, not the underlying snapshot data).
-pub fn unname_snapshot(config: &MirrorConfig, name: &str) -> Result<(), Error> {
+///
+/// Needs the lifecycle lock for the same reason as [`name_snapshot`].
+pub fn unname_snapshot(mirror: &LockedMirror, name: &str) -> Result<(), Error> {
     validate_symlink_name(name)?;
-    if let Some(latest_name) = config.get_latest_symlink_name()
+    if let Some(latest_name) = mirror.get_latest_symlink_name()
         && name == latest_name
     {
         bail!("'{name}' is the latest symlink, not a snapshot name");
     }
 
-    // The pool lock for the same reason as in `name_snapshot`: `remove_snapshot` bases its
-    // name cleanup on a listing that must not change under it.
-    let pool = pool(config)?;
+    // The pool lock on top, for the same reason as in `name_snapshot`: `remove_snapshot` bases
+    // its name cleanup on a listing that must not change under it.
+    let pool = pool(mirror)?;
     let _lock = pool.lock()?;
 
-    let dir = mirror_dir(config);
+    let dir = mirror_dir(mirror);
     let symlink_path = dir.join(name);
 
     match std::fs::symlink_metadata(&symlink_path) {

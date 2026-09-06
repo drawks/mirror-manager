@@ -12,6 +12,8 @@ use v5.36;
 use Cwd qw(abs_path);
 use File::Basename qw(dirname);
 use File::Path qw(make_path);
+use POSIX ();
+use Time::HiRes ();
 use File::Temp qw(tempdir);
 use Test::More;
 
@@ -146,6 +148,45 @@ $ENV{PROXMOX_OFFLINE_MIRROR_CONFIG} = $config;
 
 # Shared state across subtests (sequential pipeline).
 my ($out, $snap1, $snap2, $snap3, $snap_count);
+
+# A repository whose Release.gpg is a FIFO: the test server blocks opening it until this side
+# opens it too, so a snapshot creation of it stalls in its first request for as long as needed.
+sub add_stalling_mirror($id, @options) {
+    my $dists = "$testdir/fixture/repo/dists/$id";
+    make_path($dists);
+    POSIX::mkfifo("$dists/Release.gpg", 0644) or die "mkfifo: $!\n";
+    pom_ok("config mirror add"
+        . " --id $id"
+        . " --repository 'deb http://127.0.0.1:$port $id main'"
+        . " --key-path '$key'"
+        . " --architectures amd64"
+        . " --base-dir '$testdir/$id'"
+        . " --verify false"
+        . " --sync false"
+        . join('', map { " $_" } @options));
+}
+
+# Let a stalled request go on: it reads an empty file. A writer coming and going before the
+# server opened the FIFO would go unnoticed and leave the request stalled, so wait for the
+# reader: until there is one, opening for writing without blocking fails.
+sub release_stalling_mirror($id) {
+    my $fifo = "$testdir/fixture/repo/dists/$id/Release.gpg";
+    for (1 .. 1000) {
+        if (sysopen(my $fh, $fifo, POSIX::O_WRONLY | POSIX::O_NONBLOCK)) {
+            close($fh);
+            return;
+        }
+        die "open $fifo: $!\n" if $! != POSIX::ENXIO;
+        Time::HiRes::sleep(0.01);
+    }
+    die "no request waits on $fifo\n";
+}
+
+sub remove_stalling_mirror($id) {
+    unlink("$testdir/fixture/repo/dists/$id/Release.gpg") or die "unlink: $!\n";
+    rmdir("$testdir/fixture/repo/dists/$id") or die "rmdir: $!\n";
+    pom_ok("config mirror remove --id $id --remove-data true");
+}
 
 subtest "config management" => sub {
     pom_ok("config mirror add"
@@ -519,9 +560,6 @@ subtest "latest-symlink override on snapshot creation" => sub {
     ok(-l "$mirror_dir/last", "enabled in the configuration, the symlink is back");
 };
 
-# no more snapshot creates needed, stop the HTTP server
-stop_http_server();
-
 subtest "removal falls back to an older snapshot only" => sub {
     # A snapshot newer than the one the latest symlink serves exists only if its creation left the
     # symlink alone, which keeps it off the stable path on purpose. Removing the served snapshot
@@ -563,6 +601,125 @@ subtest "removal falls back to an older snapshot only" => sub {
 
     pom_ok("config mirror remove --id fallback-mirror --remove-data true");
 };
+
+subtest "concurrent snapshot creation" => sub {
+    # Snapshot creation reads the configuration and the set of names to decide what to do, and
+    # so does everything else that changes which snapshots a mirror has. Two of them at once
+    # must not act on a state the other has already replaced, so they take a lock of their own.
+    my $lockfile = "$base/.test-mirror.lck";
+    ok(-e $lockfile, "the lock file sits next to the mirror dir, not inside it");
+    ok(!-e "$mirror_dir/.test-mirror.lck", "nothing was placed where the pool scan would see it");
+
+    open(my $fh, '+<', $lockfile) or die "open $lockfile: $!\n";
+    flock($fh, 2) or die "flock: $!\n";
+    pom_fails(
+        "mirror snapshot create test-mirror",
+        "a second snapshot creation for the same mirror is refused",
+        qr/another snapshot operation is probably still running/,
+    );
+    close($fh);
+
+    advance_time();
+    pom_ok("mirror snapshot create test-mirror");
+    pass("snapshot creation works again once the lock is released");
+};
+
+subtest "snapshot lifecycle operations serialize per mirror" => sub {
+    # Everything that changes which snapshots exist, or what the symlinks mean, decides what to
+    # do from the mirror configuration and the current set of names. Two of them running at
+    # once can therefore act on a state the other has already replaced: a removal classifying
+    # names against a stale configuration deletes a renamed latest symlink as if it were an
+    # ordinary name, and then finds nothing to re-point. They all take the per-mirror lock.
+    my $lockfile = "$base/.test-mirror.lck";
+    open(my $fh, '+<', $lockfile) or die "open $lockfile: $!\n";
+    flock($fh, 2) or die "flock: $!\n";
+
+    $out = pom_ok("mirror snapshot list test-mirror");
+    my @snaps = $out =~ /^- (\S+)/mg;
+    my $victim = $snaps[0];
+
+    my $busy = qr/another snapshot operation is probably still running/;
+    pom_fails("mirror snapshot remove test-mirror '$victim'",
+        "snapshot removal takes the per-mirror lock", $busy);
+    pom_fails("mirror snapshot name test-mirror '$victim' locked-out",
+        "naming a snapshot takes the per-mirror lock", $busy);
+    pom_fails("config mirror update --id test-mirror --latest-symlink-name current",
+        "a latest-symlink rename takes the per-mirror lock", $busy);
+    pom_fails("config mirror remove --id test-mirror --remove-data true",
+        "removing the whole mirror takes the per-mirror lock", $busy);
+    # a base-dir change moves the lock file itself, so it has to take the old lock or the
+    # operation holding it becomes invisible to everything started afterwards
+    pom_fails("config mirror update --id test-mirror --base-dir '$base-moved'",
+        "changing base-dir takes the per-mirror lock", $busy);
+
+    close($fh);
+
+    # nothing above may have taken effect
+    $out = pom_ok("mirror snapshot list test-mirror");
+    like($out, qr/\Q$victim\E/, "the refused removal left the snapshot alone");
+    unlike($out, qr/locked-out/, "the refused naming created no name");
+    ok(-l "$mirror_dir/last", "the refused rename left the latest symlink alone");
+    $out = pom_ok("config mirror list");
+    like($out, qr/test-mirror/, "the refused mirror removal left the config entry alone");
+    ok(-d $mirror_dir, "and left the mirror data alone");
+    $out = pom_ok("config mirror show --id test-mirror --output-format json-pretty");
+    like($out, qr/"base-dir": "\Q$base\E"/, "the refused base-dir change was not saved");
+};
+
+subtest "a running creation holds the mirror lock" => sub {
+    # The other lifecycle subtests take the lock from here, which cannot show that a creation
+    # itself holds it while it runs. One stalled in its first request can.
+    add_stalling_mirror('stall-mirror');
+    my $creator = fork();
+    die "fork: $!\n" unless defined $creator;
+    if ($creator == 0) {
+        open(STDOUT, '>', "$testdir/stall-create.log") or POSIX::_exit(1);
+        open(STDERR, '>&', \*STDOUT) or POSIX::_exit(1);
+        exec($pom_bin, 'mirror', 'snapshot', 'create', 'stall-mirror') or POSIX::_exit(127);
+    }
+
+    # Probe the lock without blocking until the creation holds it. Taking it here while it is
+    # still free only makes the creation wait for a moment.
+    my $held = 0;
+    for (1 .. 500) {
+        open(my $probe, '>>', "$testdir/stall-mirror/.stall-mirror.lck") or die "open: $!\n";
+        my $free = flock($probe, 2 | 4);
+        close($probe);
+        if (!$free) {
+            $held = 1;
+            last;
+        }
+        Time::HiRes::sleep(0.02);
+    }
+    ok($held, "the creation took the mirror lock");
+    for my $cmd (
+        "mirror snapshot create stall-mirror",
+        "mirror snapshot remove stall-mirror 2026-01-01T00:00:00Z",
+    ) {
+        pom_fails($cmd, "'$cmd' is refused while it runs",
+            qr/another snapshot operation is probably still running/);
+    }
+
+    release_stalling_mirror('stall-mirror');
+    waitpid($creator, 0);
+
+    # A lock file that cannot be opened is a problem of its own, not a busy mirror.
+    my $lock_file = "$testdir/stall-mirror/.stall-mirror.lck";
+    unlink($lock_file) or die "unlink: $!\n";
+    mkdir($lock_file) or die "mkdir: $!\n";
+    my $lock_out = pom_fails(
+        "mirror snapshot remove stall-mirror 2026-01-01T00:00:00Z",
+        "a lock file that cannot be opened fails the operation",
+        qr/cannot open lock file .* of mirror 'stall-mirror'/,
+    );
+    unlike($lock_out, qr/probably still running/, "without blaming another operation");
+    rmdir($lock_file) or die "rmdir: $!\n";
+
+    remove_stalling_mirror('stall-mirror');
+};
+
+# no more snapshot creates needed, stop the HTTP server
+stop_http_server();
 
 subtest "config update rejects unusable latest-symlink changes" => sub {
     # Moving the symlink means reading it where it is now and writing it where it will be. When
@@ -632,6 +789,85 @@ subtest "config update rejects unusable latest-symlink changes" => sub {
     }
 };
 
+subtest "removal decides from the configuration read under the lock" => sub {
+    # The lock file lives below the base directory, so the configuration entry has to be read
+    # before the lock can be taken. A configuration update landing in between would leave the
+    # removal classifying names against an entry that is already replaced: with the latest
+    # symlink renamed meanwhile, it would delete the new name as if it were an ordinary pin.
+    # The entry is read again under the lock, so the removal has to see the rename.
+    my $rbase = "$testdir/reread";
+    pom_ok("config mirror add"
+        . " --id reread-mirror"
+        . " --repository '$repo'"
+        . " --key-path '$key'"
+        . " --architectures amd64"
+        . " --base-dir '$rbase'"
+        . " --verify false"
+        . " --sync false");
+    my $rdir = "$rbase/reread-mirror";
+    my ($older, $newer) = ('2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z');
+    make_path("$rdir/$older", "$rdir/$newer");
+    # on the newer one, so that removing it has to re-point the symlink rather than leave it
+    symlink($newer, "$rdir/last") or die "symlink: $!\n";
+
+    open(my $lock, '>>', "$rbase/.reread-mirror.lck") or die "open lock: $!\n";
+    flock($lock, 2) or die "flock: $!\n";
+
+    # The child inherits the lock descriptor above, so a descriptor on the lock file only proves
+    # something about the removal once the child has closed the inherited one. It reports that
+    # through a pipe, and the polling below starts after the report: perl's close-on-exec alone
+    # would leave the descriptor visible until the child gets around to exec.
+    pipe(my $closed_r, my $closed_w) or die "pipe: $!\n";
+    my $remover = fork();
+    die "fork: $!\n" unless defined $remover;
+    if ($remover == 0) {
+        close($closed_r);
+        close($lock) or POSIX::_exit(1);
+        syswrite($closed_w, 'x') or POSIX::_exit(1);
+        close($closed_w);
+        open(STDOUT, '>', "$testdir/reread-remove.log") or POSIX::_exit(1);
+        open(STDERR, '>&', \*STDOUT) or POSIX::_exit(1);
+        exec($pom_bin, 'mirror', 'snapshot', 'remove', 'reread-mirror', $newer)
+            or POSIX::_exit(127);
+    }
+    close($closed_w);
+    my $closed = '';
+    sysread($closed_r, $closed, 1);
+    close($closed_r);
+    is($closed, 'x', "the child closed the inherited lock descriptor");
+    # Wait until the removal has the lock file open: the file's location comes from the entry,
+    # so it has read the entry by then, and it cannot read it again before the lock is released
+    # below. Observing that state rather than sleeping proves the removal decides from a second
+    # read, not from a first one that merely happened to come late.
+    my $lock_path = abs_path("$rbase/.reread-mirror.lck");
+    my $waiting = 0;
+    for (1 .. 1000) {
+        if (grep { (readlink($_) // '') eq $lock_path } glob("/proc/$remover/fd/*")) {
+            $waiting = 1;
+            last;
+        }
+        Time::HiRes::sleep(0.01);
+    }
+    ok($waiting, "the removal has read the entry and waits for the lock");
+    # Change the entry while it waits, directly in the file: the command for it would need the
+    # very lock this test holds.
+    my $cfg = PVE::Tools::file_get_contents($config);
+    $cfg =~ s/^(mirror: reread-mirror\n)/$1\tlatest-symlink-name current\n/m
+        or die "mirror entry not found in $config\n";
+    PVE::Tools::file_set_contents($config, $cfg);
+    rename("$rdir/last", "$rdir/current") or die "rename: $!\n";
+    close($lock);
+
+    waitpid($remover, 0);
+    is($?, 0, "the removal completed once the lock was released");
+    my $log = PVE::Tools::file_get_contents("$testdir/reread-remove.log");
+    like($log, qr/Updated 'current' symlink -> \Q$older\E/,
+        "the removal re-pointed the renamed symlink instead of deleting it as a name");
+    is(readlink("$rdir/current") // 'MISSING', $older, "the stable path still serves a snapshot");
+
+    pom_ok("config mirror remove --id reread-mirror --remove-data true");
+};
+
 subtest "medium sync, status, diff and gc" => sub {
     my $medium_dir = "$testdir/medium";
     mkdir($medium_dir) or die "mkdir $medium_dir: $!\n";
@@ -697,6 +933,34 @@ subtest "error handling" => sub {
 };
 
 subtest "mirror removal" => sub {
+    # Without --remove-data, a mirror whose base directory is not writable, where no snapshot
+    # operation can run and no lock file can be created, is dropped from the configuration all
+    # the same, as it always was.
+    SKIP: {
+        skip "root can write to read-only directories", 3 if $> == 0;
+        my $rbase = "$testdir/readonly";
+        pom_ok("config mirror add"
+            . " --id readonly-mirror"
+            . " --repository '$repo'"
+            . " --key-path '$key'"
+            . " --architectures amd64"
+            . " --base-dir '$rbase'"
+            . " --verify false"
+            . " --sync false");
+        unlink("$rbase/.readonly-mirror.lck");
+        chmod(0555, $rbase) or die "chmod: $!\n";
+        # the same goes for updating its entry, the lifecycle fields included
+        pom_ok("config mirror update --id readonly-mirror --latest-symlink false");
+        pom_ok("config mirror update --id readonly-mirror --base-dir '$rbase-moved'");
+        like(pom_ok("config mirror show --id readonly-mirror --output-format json-pretty"),
+            qr/"base-dir": "\Q$rbase-moved\E"/, "a read-only mirror can be updated");
+        pom_ok("config mirror update --id readonly-mirror --base-dir '$rbase'");
+        pom_ok("config mirror remove --id readonly-mirror --remove-data false");
+        chmod(0755, $rbase) or die "chmod: $!\n";
+        unlike(pom_ok("config mirror list"), qr/readonly-mirror/, "a read-only mirror is removed");
+        ok(-d "$rbase/readonly-mirror", "without its data");
+    }
+
     pom_ok("config mirror remove --id test-mirror --remove-data true");
     my (undef, $list_out) = pom("config mirror list", noerr => 1);
     unlike($list_out, qr/test-mirror/, "mirror removed from config");
