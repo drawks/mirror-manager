@@ -67,6 +67,25 @@ latest-symlink settings. These operations also wait up to five seconds for the l
 the mirror is still busy. Since snapshot creation can take hours, schedule operations for the same
 mirror so they do not overlap.
 
+Request Timeouts
+----------------
+
+By default, each repository request has a total time limit of 15 minutes, plus the transfer time
+at 64 KiB/s when the expected file size is known. This bounds stalled requests while allowing large
+packages to download over slow connections. The ``request-timeout`` option overrides this with a
+fixed limit in seconds, up to 604800 (one week). Set it to 0 to disable the limit:
+
+.. code-block:: console
+
+  proxmox-offline-mirror config mirror update --id debian-bookworm-security --request-timeout 0
+
+To return to the default limit:
+
+.. code-block:: console
+
+  proxmox-offline-mirror config mirror update --id debian-bookworm-security \
+    --delete request-timeout
+
 Latest Snapshot Symlink
 -----------------------
 

@@ -9,7 +9,7 @@ use flate2::bufread::GzDecoder;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use nix::libc;
 
-use proxmox_http::{HttpClient, client::sync::Client};
+use proxmox_http::{HttpClient, ProxyConfig};
 use proxmox_schema::{ApiType, Schema};
 use proxmox_sys::fs::{create_path, file_get_contents};
 
@@ -209,7 +209,8 @@ struct ParsedMirrorConfig {
     pub verify: bool,
     pub sync: bool,
     pub auth: Option<String>,
-    pub client: Client,
+    pub request_timeout: Option<u64>,
+    pub proxy_config: Option<ProxyConfig>,
     pub ignore_errors: bool,
     pub skip: SkipConfig,
     pub weak_crypto: WeakCryptoConfig,
@@ -242,7 +243,10 @@ impl TryInto<ParsedMirrorConfig> for MirrorConfig {
             verify: self.verify,
             sync: self.sync,
             auth: None,
-            client: http::client()?,
+            request_timeout: self.request_timeout,
+            // parsed once here, so that a malformed proxy setting fails the run with its own
+            // error instead of every request with a download failure
+            proxy_config: ProxyConfig::from_proxy_env()?,
             ignore_errors: self.ignore_errors,
             skip: self.skip,
             weak_crypto,
@@ -275,15 +279,20 @@ fn get_repo_url(repo: &APTRepository, path: &str) -> String {
 ///
 /// Only fetches and returns data, doesn't store anything anywhere.
 fn fetch_repo_file(
-    client: &Client,
+    config: &ParsedMirrorConfig,
     uri: &str,
     max_size: usize,
     checksums: Option<&CheckSums>,
-    auth: Option<&str>,
 ) -> Result<FetchResult, Error> {
     println!("-> GET '{}'..", uri);
 
-    let headers = if let Some(auth) = auth {
+    // Only a file a signed index references has a known size, and it always comes with checksums.
+    // The Release files are fetched against a generous upper bound instead, which says nothing
+    // about how long they take.
+    let size = checksums.map(|_| max_size);
+    let client = http::repository_client(config.proxy_config.clone(), size, config.request_timeout);
+
+    let headers = if let Some(auth) = config.auth.as_deref() {
         let mut map = HashMap::new();
         map.insert("Authorization".to_string(), auth.to_string());
         Some(map)
@@ -323,11 +332,10 @@ fn fetch_release(
     let (name, fetched, sig) = if detached {
         println!("Fetching Release/Release.gpg files");
         let sig = match fetch_repo_file(
-            &config.client,
+            config,
             &get_dist_url(&config.repository, "Release.gpg"),
             1024 * 1024,
             None,
-            config.auth.as_deref(),
         ) {
             Ok(res) => res,
             Err(err) => {
@@ -337,11 +345,10 @@ fn fetch_release(
         };
 
         let mut fetched = match fetch_repo_file(
-            &config.client,
+            config,
             &get_dist_url(&config.repository, "Release"),
             256 * 1024 * 1024,
             None,
-            config.auth.as_deref(),
         ) {
             Ok(res) => res,
             Err(err) => {
@@ -354,11 +361,10 @@ fn fetch_release(
     } else {
         println!("Fetching InRelease file");
         let fetched = match fetch_repo_file(
-            &config.client,
+            config,
             &get_dist_url(&config.repository, "InRelease"),
             256 * 1024 * 1024,
             None,
-            config.auth.as_deref(),
         ) {
             Ok(res) => res,
             Err(err) => {
@@ -576,13 +582,7 @@ fn fetch_plain_file(
             fetched: 0,
         }
     } else {
-        let fetched = fetch_repo_file(
-            &config.client,
-            url,
-            max_size,
-            Some(checksums),
-            config.auth.as_deref(),
-        )?;
+        let fetched = fetch_repo_file(config, url, max_size, Some(checksums))?;
         locked.add_file(fetched.data_ref(), checksums, config.sync)?;
         fetched
     };

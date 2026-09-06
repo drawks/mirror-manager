@@ -569,8 +569,13 @@ subtest "config update" => sub {
         "setting and deleting a property at once is refused",
         qr/cannot set and delete "skip-packages" in the same update/,
     );
+    pom_fails(
+        "config mirror update --id test-mirror --request-timeout 604801",
+        "a request timeout beyond a week is refused",
+        qr/604800/,
+    );
     unlike(pom_ok("config mirror show --id test-mirror --output-format json-pretty"),
-        qr/skip-packages/, "which changed nothing");
+        qr/skip-packages|request-timeout/, "neither changed anything");
 };
 
 subtest "latest-symlink override on snapshot creation" => sub {
@@ -645,6 +650,26 @@ subtest "removal falls back to an older snapshot only" => sub {
     ok(-d "$fdir/$t", "which is still there");
 
     pom_ok("config mirror remove --id fallback-mirror --remove-data true");
+};
+
+subtest "a stalled request runs into the configured timeout" => sub {
+    # A stall like the one the lock subtest uses, left alone this time: only the request cap
+    # ends it. The default grows with the file size and is far too long to wait for here, the
+    # configured cap replaces it, and deleting the setting brings the default back.
+    add_stalling_mirror('timeout-mirror', '--request-timeout 2');
+    my $started = Time::HiRes::time();
+    my ($rc, $timeout_out) = pom("mirror snapshot create timeout-mirror", noerr => 1);
+    my $took = Time::HiRes::time() - $started;
+    cmp_ok($rc, '>', 0, "the stalled creation fails");
+    like($timeout_out, qr/timeout/i, "on the request timeout");
+    cmp_ok($took, '<', 60, "rather than waiting for the default");
+
+    pom_ok("config mirror update --id timeout-mirror --delete request-timeout");
+    unlike(pom_ok("config mirror show --id timeout-mirror --output-format json-pretty"),
+        qr/request-timeout/, "--delete resets the setting");
+
+    release_stalling_mirror('timeout-mirror');
+    remove_stalling_mirror('timeout-mirror');
 };
 
 subtest "concurrent snapshot creation" => sub {

@@ -146,6 +146,12 @@ pub struct WeakCryptoConfig {
             schema: LATEST_SYMLINK_NAME_SCHEMA,
             optional: true,
         },
+        "request-timeout": {
+            type: Integer,
+            optional: true,
+            minimum: 0,
+            maximum: 604800,
+        },
     }
 )]
 #[derive(Clone, Debug, Serialize, Deserialize, Updater)]
@@ -185,6 +191,10 @@ pub struct MirrorConfig {
     /// Name of the latest-snapshot symlink.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latest_symlink_name: Option<String>,
+    /// Maximum duration of a repository request in seconds, or 0 for no limit. By default, allow
+    /// 15 minutes plus the transfer time at 64 KiB/s when the expected file size is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_timeout: Option<u64>,
 }
 
 #[api]
@@ -206,6 +216,8 @@ pub enum DeletableMirrorProperty {
     LatestSymlink,
     /// Reset `latest-symlink-name`.
     LatestSymlinkName,
+    /// Reset `request-timeout`.
+    RequestTimeout,
 }
 
 impl MirrorConfig {

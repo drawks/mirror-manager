@@ -275,6 +275,7 @@ pub fn update_mirror(
             DeletableMirrorProperty::WeakCrypto => update.weak_crypto.is_some(),
             DeletableMirrorProperty::LatestSymlink => update.latest_symlink.is_some(),
             DeletableMirrorProperty::LatestSymlinkName => update.latest_symlink_name.is_some(),
+            DeletableMirrorProperty::RequestTimeout => update.request_timeout.is_some(),
         };
         if also_set {
             let name = serde_json::to_value(property)?;
@@ -288,6 +289,7 @@ pub fn update_mirror(
             DeletableMirrorProperty::WeakCrypto => data.weak_crypto = None,
             DeletableMirrorProperty::LatestSymlink => data.latest_symlink = None,
             DeletableMirrorProperty::LatestSymlinkName => data.latest_symlink_name = None,
+            DeletableMirrorProperty::RequestTimeout => data.request_timeout = None,
         }
     }
 
@@ -332,6 +334,9 @@ pub fn update_mirror(
     }
     if let Some(latest_symlink_name) = update.latest_symlink_name {
         data.latest_symlink_name = Some(latest_symlink_name);
+    }
+    if let Some(request_timeout) = update.request_timeout {
+        data.request_timeout = Some(request_timeout);
     }
     let new_name = data.get_latest_symlink_name().map(str::to_owned);
     let symlink_change = new_name != old_name;

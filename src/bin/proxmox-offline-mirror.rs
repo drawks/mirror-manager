@@ -498,6 +498,7 @@ fn action_add_mirror(config: &SectionConfigData) -> Result<Vec<MirrorConfig>, Er
                 weak_crypto: None,
                 latest_symlink: None,
                 latest_symlink_name: None,
+                request_timeout: None,
             });
         }
     }
@@ -516,6 +517,7 @@ fn action_add_mirror(config: &SectionConfigData) -> Result<Vec<MirrorConfig>, Er
         weak_crypto: None,
         latest_symlink: None,
         latest_symlink_name: None,
+        request_timeout: None,
     };
 
     configs.push(main_config);
