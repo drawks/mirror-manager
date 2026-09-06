@@ -588,6 +588,97 @@ subtest "config update" => sub {
         qr/skip-packages|request-timeout/, "neither changed anything");
 };
 
+subtest "corrupt pool file is repaired in place" => sub {
+    # Damaged content must be rewritten through the inode the pool already has. Publishing a
+    # replacement instead would leave every snapshot that links the file pointing at an inode
+    # the pool no longer knows, which the next garbage collection deletes out of those older
+    # snapshots even though they were never part of the repair.
+    # test-foo is never superseded by a later subtest, so the current index still references
+    # it and a new snapshot actually looks at its pool entry
+    my ($deb) = grep { -f $_ } glob("$mirror_dir/$snap1/pool/main/test-foo_*.deb");
+    ok($deb, "the first snapshot has the test-foo package");
+    my $ino = (stat($deb))[1];
+    my $good = PVE::Tools::file_get_contents($deb);
+
+    my ($pool_file) = grep { -f $_ && (stat($_))[1] == $ino }
+        glob("$base/.pool/sha256/* $base/.pool/sha512/*");
+    ok($pool_file, "found the pool entry backing that package");
+
+    # truncating write, so the corruption lands in the shared inode rather than a new one
+    open(my $fh, '>', $pool_file) or die "open $pool_file: $!\n";
+    print $fh "corrupted\n";
+    close($fh);
+    isnt(PVE::Tools::file_get_contents($deb), $good, "the older snapshot now sees the damage");
+
+    pom_ok("config mirror update --id test-mirror --verify true");
+    advance_time();
+    $out = pom_ok("mirror snapshot create test-mirror");
+    like($out, qr/Repairing damaged pool file/, "the damage was found and repaired");
+    is((stat($pool_file))[1], $ino, "the repair kept the pool inode");
+    is(PVE::Tools::file_get_contents($deb), $good, "the older snapshot has correct content again");
+
+    pom_ok("mirror gc test-mirror");
+    ok(-f $deb, "the repaired file survives garbage collection");
+    is(PVE::Tools::file_get_contents($deb), $good, "and still has the right content afterwards");
+    # An index reaches the pool through a different path than a package: snapshot creation
+    # serves it from a shortcut that reads the stored copy directly, and that shortcut has to
+    # fetch a damaged index again rather than fail the whole run on it.
+    #
+    # The newest snapshot, not the first one: its index is the one a new snapshot creation
+    # looks up again.
+    $out = pom_ok("mirror snapshot list test-mirror");
+    my @all_snaps = $out =~ /^- (\S+)/mg;
+    my $latest = $all_snaps[-1];
+    my $index = "$mirror_dir/$latest/dists/testing/main/binary-amd64/Packages";
+    ok(-f $index, "the newest snapshot has an uncompressed index");
+    my $index_ino = (stat($index))[1];
+    my $index_good = PVE::Tools::file_get_contents($index);
+    my ($index_pool) = grep { -f $_ && (stat($_))[1] == $index_ino }
+        glob("$base/.pool/sha256/* $base/.pool/sha512/*");
+    ok($index_pool, "found the pool entry backing the index");
+
+    open(my $index_fh, '>', $index_pool) or die "open $index_pool: $!\n";
+    print $index_fh "corrupted index\n";
+    close($index_fh);
+
+    advance_time();
+    $out = pom_ok("mirror snapshot create test-mirror");
+    like($out, qr/failed verification, fetching it again/,
+        "the damaged index is reported, not fatal");
+    is((stat($index_pool))[1], $index_ino, "the index repair kept the pool inode");
+    is(PVE::Tools::file_get_contents($index), $index_good,
+        "the snapshot that already linked the index is correct again");
+
+    pom_ok("mirror gc test-mirror");
+    is(PVE::Tools::file_get_contents($index), $index_good,
+        "and the repaired index survives garbage collection");
+
+    # Without verification a stored compressed index is used unchecked, and only reading it
+    # shows damage. It has to be fetched again then, rather than fail this and every following
+    # creation.
+    {
+        pom_ok("config mirror update --id test-mirror --verify false");
+        my $gz = "$index.gz";
+        my $gz_ino = (stat($gz))[1];
+        my $gz_good = PVE::Tools::file_get_contents($gz);
+        my ($gz_pool) = grep { -f $_ && (stat($_))[1] == $gz_ino }
+            glob("$base/.pool/sha256/* $base/.pool/sha512/*");
+        ok($gz_pool, "found the pool entry backing the compressed index");
+        my $flipped = $gz_good;
+        my $at = length($flipped) >> 1;
+        substr($flipped, $at, 1) = chr(ord(substr($flipped, $at, 1)) ^ 0xff);
+        open(my $flip_fh, '+<', $gz_pool) or die "open $gz_pool: $!\n";
+        print {$flip_fh} $flipped;
+        close($flip_fh);
+        advance_time();
+        $out = pom_ok("mirror snapshot create test-mirror");
+        like($out, qr/is unusable, fetching it again/, "an unverified damaged index is fetched");
+        is((stat($gz_pool))[1], $gz_ino, "into the inode it had");
+        is(PVE::Tools::file_get_contents($gz), $gz_good, "repairing it for the older snapshot");
+        pom_ok("config mirror update --id test-mirror --verify true");
+    }
+};
+
 subtest "inconsistent repository metadata cannot corrupt the pool" => sub {
     # The pool is addressed by content, so data may only be filed under a digest it actually
     # has. A signed Release or Packages index does not guarantee that on its own: its entries

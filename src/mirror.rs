@@ -17,7 +17,7 @@ use proxmox_sys::fs::{create_path, file_get_contents};
 
 use crate::config::{MirrorConfig, SkipConfig, SubscriptionKey, WeakCryptoConfig};
 use crate::helpers::http;
-use crate::pool::{Pool, verify_all_checksums};
+use crate::pool::{Pool, PoolLockGuard, verify_all_checksums};
 use crate::snapshot_name::{
     atomic_update_symlink, create_named_symlink, ensure_path_usable_as_symlink,
     fixup_latest_symlink_for_removal, list_snapshot_names, validate_symlink_name,
@@ -402,9 +402,7 @@ fn fetch_release(
 
     let locked = &config.pool.lock_shared()?;
 
-    if !locked.contains(&csums) {
-        locked.add_file(content, &csums, config.sync)?;
-    }
+    locked.add_file(content, &csums, config.sync)?;
 
     if detached {
         locked.link_file(
@@ -417,9 +415,7 @@ fn fetch_release(
             sha512,
             ..Default::default()
         };
-        if !locked.contains(&csums) {
-            locked.add_file(&sig, &csums, config.sync)?;
-        }
+        locked.add_file(&sig, &csums, config.sync)?;
         locked.link_file(
             &csums,
             Path::new(&get_dist_path(&config.repository, prefix, "Release.gpg")),
@@ -489,52 +485,61 @@ fn fetch_index_file(
     let url = get_dist_url(&config.repository, &reference.path);
     let path = get_dist_path(&config.repository, prefix, &reference.path);
 
+    let mut use_cache = true;
     if let Some(uncompressed) = uncompressed {
         let uncompressed_path = get_dist_path(&config.repository, prefix, &uncompressed.path);
 
         // Hold one shared lock across the checks, the reads and both link operations so a
         // concurrent exclusive GC cannot remove a pool entry between the check and its use.
         let locked = config.pool.lock_shared()?;
-        if locked.contains(&reference.checksums) && locked.contains(&uncompressed.checksums) {
-            // Both forms are linked into the snapshot, so both get the configured check.
-            if config.verify {
-                locked.get_contents(&uncompressed.checksums, true)?;
-            }
-            // Only package indices decide what gets mirrored, and only their data is used. Any
-            // other index, like the Contents ones of hundreds of megabytes, is linked as the pool
-            // has it, rather than decompressed and checked on every run.
-            let data = if reference.file_type.is_package_index() {
-                // Hold the stored compressed copy against the uncompressed reference like a
-                // download: a failed run, a dry run or another mirror of the repository may have
-                // cached a new compressed index next to a stale uncompressed entry.
-                let raw = locked.get_contents(&reference.checksums, config.verify)?;
-                let data = decompress(
-                    &raw,
-                    reference.file_type.compression(),
-                    Some(uncompressed.size),
-                )?;
-                verify_all_checksums(&uncompressed.checksums, &data).map_err(|err| {
-                    format_err!(
-                        "decompressed '{}' does not match the repository's reference for '{}' - \
-                         {err}",
-                        reference.path,
-                        uncompressed.path
-                    )
-                })?;
-                data
-            } else {
-                if config.verify {
-                    locked.get_contents(&reference.checksums, true)?;
-                }
-                Vec::new()
-            };
-
+        // Only package indices decide what gets mirrored, and only their data is used. Any other
+        // index, like the Contents ones of hundreds of megabytes, is linked as the pool has it
+        // once both forms pass the configured check, without reading it on every run.
+        if !reference.file_type.is_package_index()
+            && pool_has_usable(&locked, config, reference)
+            && pool_has_usable(&locked, config, uncompressed)
+        {
             if !dry_run {
-                // Ensure they're linked at current path
                 locked.link_file(&reference.checksums, &path)?;
                 locked.link_file(&uncompressed.checksums, &uncompressed_path)?;
             }
-            return Ok(FetchResult { data, fetched: 0 });
+            return Ok(FetchResult {
+                data: Vec::new(),
+                fetched: 0,
+            });
+        }
+
+        // A miss falls through to the fetch below instead of failing the run: it hands verified
+        // data to `add_file`, which repairs a damaged entry in place, the same recovery the
+        // package and plain file paths perform.
+        match cached_index_data(&locked, config, reference, uncompressed) {
+            Some(Ok(data)) => {
+                if dry_run {
+                    return Ok(FetchResult { data, fetched: 0 });
+                }
+                // Both forms are linked into the snapshot, so the stored uncompressed copy gets
+                // the configured check too. The data verified above repairs it where it fails.
+                if reference.path != uncompressed.path
+                    && !pool_has_usable(&locked, config, uncompressed)
+                {
+                    locked.add_file(&data, &uncompressed.checksums, config.sync)?;
+                }
+                // Ensure they're linked at current path
+                locked.link_file(&reference.checksums, &path)?;
+                locked.link_file(&uncompressed.checksums, &uncompressed_path)?;
+                return Ok(FetchResult { data, fetched: 0 });
+            }
+            // The cached copy passed the configured check, yet does not decompress to what the
+            // reference says, so the check could not see the damage: fetch it again rather than
+            // serve the same copy once more, which would fail the same way.
+            Some(Err(err)) => {
+                eprintln!(
+                    "Warning: cached '{}' is unusable, fetching it again - {err}",
+                    reference.path
+                );
+                use_cache = false;
+            }
+            None => {}
         }
     }
 
@@ -559,12 +564,7 @@ fn fetch_index_file(
         .fold(None, |res, url| match res {
             Some(Ok(res)) => Some(Ok(res)),
             _ => Some(fetch_plain_file(
-                config,
-                url,
-                &path,
-                reference.size,
-                &reference.checksums,
-                dry_run,
+                config, url, &path, reference, dry_run, use_cache,
             )),
         })
         .ok_or_else(|| format_err!("Failed to retrieve {}", reference.path))??;
@@ -598,9 +598,7 @@ fn fetch_index_file(
 
     let locked = &config.pool.lock_shared()?;
     if let Some(uncompressed) = uncompressed {
-        if !locked.contains(&uncompressed.checksums) {
-            locked.add_file(res.data_ref(), &uncompressed.checksums, config.sync)?;
-        }
+        locked.add_file(res.data_ref(), &uncompressed.checksums, config.sync)?;
 
         // Ensure it's linked at current path
         let uncompressed_path = get_dist_path(&config.repository, prefix, &uncompressed.path);
@@ -614,22 +612,28 @@ fn fetch_index_file(
 ///
 /// Will skip fetching if matching file already exists locally, in which case it will just be
 /// re-linked under the new path.
+///
+/// With `use_cache` false the file is fetched even if the pool has a copy, for a copy the caller
+/// found unusable in a way the configured check does not see.
 fn fetch_plain_file(
     config: &ParsedMirrorConfig,
     url: &str,
     file: &Path,
-    max_size: usize,
-    checksums: &CheckSums,
+    reference: &FileReference,
     dry_run: bool,
+    use_cache: bool,
 ) -> Result<FetchResult, Error> {
+    let checksums = &reference.checksums;
     // Two-phase like the package fetch paths: serve cache hits and link under one short-lived
     // shared lock, but never hold it across the network fetch, where a slow download would
     // starve an exclusive locker like GC into its acquisition timeout. The pool is
     // content-addressed, so fetchers racing for the same file converge on re-add.
-    {
+    if use_cache {
         let locked = config.pool.lock_shared()?;
-        if locked.contains(checksums) {
-            let data = locked.get_contents(checksums, config.verify)?;
+        // A miss, an unreadable or damaged entry included, is served by the re-fetch below,
+        // which hands correct data to `add_file` to repair the entry in place and with it every
+        // snapshot already linking the file.
+        if let Some(data) = pool_cached_contents(&locked, config, reference) {
             if !dry_run {
                 // Ensure it's linked at current path
                 locked.link_file(checksums, file)?;
@@ -638,7 +642,7 @@ fn fetch_plain_file(
         }
     }
 
-    let fetched = fetch_repo_file(config, url, max_size, Some(checksums))?;
+    let fetched = fetch_repo_file(config, url, reference.size, Some(checksums))?;
 
     let locked = config.pool.lock_shared()?;
     locked.add_file(fetched.data_ref(), checksums, config.sync)?;
@@ -868,25 +872,108 @@ struct WorkItem {
     checksums: CheckSums,
 }
 
-/// Link `checksums` from the pool to `full_path` if the pool has (verified) content for it.
+/// Whether the pool holds a usable copy of `reference`, verified if the mirror asks for it.
 ///
-/// Takes its own short-lived shared lock, so callers iterating a large, mostly-cached batch do
-/// not starve an exclusive locker (GC/destroy) into its acquisition timeout - with verification
-/// enabled such a batch can take minutes.
+/// An entry that cannot be read counts as missing, like one that fails its check: the caller
+/// then fetches the file again and `add_file` repairs the entry in place, with it every
+/// snapshot already linking the file.
+fn pool_has_usable(
+    locked: &PoolLockGuard<'_>,
+    config: &ParsedMirrorConfig,
+    reference: &FileReference,
+) -> bool {
+    if config.verify {
+        locked
+            .contains_verified(&reference.checksums)
+            .unwrap_or(false)
+    } else {
+        locked.contains(&reference.checksums)
+    }
+}
+
+/// The pool's copy of `reference` if it is usable, for callers that need the content rather
+/// than a link. With verification enabled, the read that checks the data is the one that
+/// returns it.
+///
+/// `None` for a missing entry, and for one that cannot be read or fails its check, like
+/// [`pool_has_usable`].
+fn pool_cached_contents(
+    locked: &PoolLockGuard<'_>,
+    config: &ParsedMirrorConfig,
+    reference: &FileReference,
+) -> Option<Vec<u8>> {
+    let checksums = &reference.checksums;
+    if !locked.contains(checksums) {
+        return None;
+    }
+    match locked.get_contents(checksums, config.verify) {
+        Ok(data) => Some(data),
+        Err(err) => {
+            eprintln!(
+                "Warning: cached '{}' failed verification, fetching it again - {err}",
+                reference.path
+            );
+            None
+        }
+    }
+}
+
+/// The uncompressed content of index `reference` as the pool has it.
+///
+/// `None` if the stored copy of `reference` is missing or fails the configured check. Otherwise
+/// the copy has to decompress to what the `uncompressed` reference says, the relation the fetch
+/// path verifies too: the two are separate entries in the Release file, and serving the stored
+/// uncompressed copy as it is would let a repository listing a stale uncompressed digest through
+/// whenever both copies are cached already, for example after a dry run or a failed attempt.
+fn cached_index_data(
+    locked: &PoolLockGuard<'_>,
+    config: &ParsedMirrorConfig,
+    reference: &FileReference,
+    uncompressed: &FileReference,
+) -> Option<Result<Vec<u8>, Error>> {
+    let cached = pool_cached_contents(locked, config, reference)?;
+    if reference.path == uncompressed.path {
+        return Some(Ok(cached));
+    }
+    let compression = reference.file_type.compression();
+    Some(
+        decompress(&cached, compression, Some(uncompressed.size)).and_then(|data| {
+            verify_all_checksums(&uncompressed.checksums, &data)?;
+            Ok(data)
+        }),
+    )
+}
+
+/// Link `checksums` from the pool to `full_path` if the pool has content for it, verified if
+/// the mirror asks for verification.
+///
+/// A cached entry failing verification is reported as a miss, so the caller re-downloads it and
+/// `add_file` repairs the pool entry in place. Takes its own short-lived shared lock, so callers
+/// iterating a large, mostly-cached batch do not keep an exclusive lock waiting until its
+/// timeout expires, for example one taken by a garbage collection - with verification enabled
+/// such a batch can take minutes.
 fn link_if_cached(
     config: &ParsedMirrorConfig,
     checksums: &CheckSums,
     full_path: &Path,
 ) -> Result<bool, Error> {
     let locked = config.pool.lock_shared()?;
-    if !locked.contains(checksums) {
+    let cached = if config.verify {
+        locked.contains_verified(checksums)?
+    } else {
+        locked.contains(checksums)
+    };
+    if !cached {
         return Ok(false);
     }
-    if config.verify {
-        locked.get_contents(checksums, true)?;
+    match locked.link_file(checksums, full_path) {
+        Ok(_) => Ok(true),
+        // Report a cache miss rather than failing the whole run if the entry disappeared
+        // between the check and the link. No shared holder removes pool entries, so this needs
+        // something outside the tool deleting from the pool, but recovering costs one download.
+        Err(_) if !locked.contains(checksums) => Ok(false),
+        Err(err) => Err(err),
     }
-    locked.link_file(checksums, full_path)?;
-    Ok(true)
 }
 
 /// Fetch binary packages using a two-phase approach.

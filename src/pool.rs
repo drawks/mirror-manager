@@ -96,6 +96,14 @@ impl Pool {
     ///
     /// Multiple shared locks can be held concurrently, allowing parallel snapshot creations. An
     /// exclusive lock (for GC/destroy) waits for all shared locks to be released first.
+    ///
+    /// Shared holders never remove a pool entry, so an entry that exists when a shared lock is
+    /// taken stays valid for as long as it is held. The one exception is a misfiled name, a wrong
+    /// extra name on the inode of another file, which `add_file` atomically replaces by a name for
+    /// the right content; the inode stays.
+    /// Corrupt content is repaired inside the existing inode by [`PoolLockGuard::add_file`] rather
+    /// than unlinked, which keeps every hardlink that `link_dir` already holds registered and
+    /// fixes the snapshots using it instead of turning them into garbage collection fodder.
     pub(crate) fn lock_shared(&self) -> Result<PoolLockGuard<'_>, Error> {
         let timeout = std::time::Duration::new(30, 0);
         let lock = Some(proxmox_sys::fs::open_file_locked(
@@ -111,7 +119,7 @@ impl Pool {
         })
     }
 
-    /// Returns whether the pool contain a file for the given checksum.
+    /// Returns whether the pool contains a file for the given checksum.
     pub(crate) fn contains(&self, checksums: &CheckSums) -> bool {
         match self.get_checksum_paths(checksums) {
             Ok(paths) => paths.iter().any(|path| path.exists()),
@@ -190,6 +198,25 @@ impl Pool {
         lock_path
     }
 
+    fn replacement_lock_path(&self) -> PathBuf {
+        self.pool_dir.join(".replace.lock")
+    }
+
+    fn is_lock_path(&self, path: &Path) -> bool {
+        path == self.lock_path() || path == self.replacement_lock_path()
+    }
+
+    /// Acquire the lock serializing the replacement of misfiled names, see
+    /// [`PoolLockGuard::replace_misfiled`]. Only taken while holding a pool lock.
+    fn lock_replacement(&self) -> Result<File, Error> {
+        proxmox_sys::fs::open_file_locked(
+            self.replacement_lock_path(),
+            std::time::Duration::new(30, 0),
+            true,
+            CreateOptions::default(),
+        )
+    }
+
     pub(crate) fn get_path(&self, rel_path: &Path) -> Result<PathBuf, Error> {
         let mut path = self.link_dir.clone();
         path.push(rel_path);
@@ -203,6 +230,28 @@ impl Pool {
 }
 
 impl PoolLockGuard<'_> {
+    /// Check whether the pool contains a file whose content matches `checksums`.
+    ///
+    /// Returns `Ok(true)` if the file exists and its data verifies, or `Ok(false)` if missing
+    /// or if the content does not match. This only reports, the repair happens in
+    /// [`Self::add_file`] once the caller has fetched correct data.
+    pub(crate) fn contains_verified(&self, checksums: &CheckSums) -> Result<bool, Error> {
+        for path in &self.get_checksum_paths(checksums)? {
+            if !path.exists() {
+                continue;
+            }
+            let data = file_get_contents(path)?;
+            if let Err(err) = verify_all_checksums(checksums, &data) {
+                eprintln!(
+                    "Warning: pool file {path:?} failed verification, fetching it again - {err}"
+                );
+                return Ok(false);
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     // Helper to scan the pool for all checksum files and the total link count. The resulting
     // HashMap can be used to check whether files in `link_dir` are properly registered in the
     // pool or orphaned.
@@ -215,14 +264,13 @@ impl PoolLockGuard<'_> {
             let name = pool_entry.file_name().to_owned();
 
             let path = pool_entry.into_path();
-            if path == self.lock_path() {
+            if self.is_lock_path(&path) {
                 continue;
             };
 
             // Skip tempfiles before stat-ing: `publish_pool_file_exclusive` unlinks them right
             // after linking, and this walk runs under a shared lock, so a concurrent add can
-            // make one vanish between readdir and stat. Same for a real entry dropped by
-            // another shared holder - neither is a reason to abort the scan.
+            // make one vanish between readdir and stat, which is no reason to abort the scan.
             if path
                 .file_name()
                 .is_some_and(|name| name.to_string_lossy().starts_with(".tmp."))
@@ -323,11 +371,14 @@ impl PoolLockGuard<'_> {
 
             match inode_map.get(&meta.st_ino()) {
                 Some(csum) => {
-                    if target.contains(csum) {
-                        if verify {
-                            target.get_contents(csum, true)?;
-                        }
+                    // A target entry failing verification is re-added from the source below,
+                    // which repairs it in place, instead of failing the sync.
+                    let present = if verify {
+                        target.contains_verified(csum)?
                     } else {
+                        target.contains(csum)
+                    };
+                    if !present {
                         let contents = self.get_contents(csum, verify)?;
                         target.add_file(&contents, csum, sync)?;
 
@@ -411,32 +462,53 @@ impl PoolLockGuard<'_> {
         Ok(())
     }
 
-    /// Adds a new checksum file.
+    /// Add `data` to the pool under `checksums`, repairing a damaged entry if one is there.
     ///
-    /// If `checksums` contains multiple trusted checksums, they will be linked to the first checksum file.
+    /// If `checksums` contains multiple trusted checksums, they will be linked to the first
+    /// checksum file. The caller must have verified `data` against `checksums` beforehand.
     ///
-    /// Safe to call concurrently under shared locks: the primary path is published via a
+    /// Safe to call concurrently under shared locks: a missing path is published via a
     /// tempfile + `link(2)` that fails atomically with EEXIST if another writer got there
     /// first, so the inode that pre-existing hardlinks under `link_dir` already point to is
     /// never rotated. Secondary checksum paths use the same EEXIST-tolerant `hard_link`.
+    ///
+    /// An existing path holding different bytes is rewritten in place instead. The pool is
+    /// addressed by content, so `data` is by definition what that path must hold, which makes
+    /// the rewrite idempotent no matter how many callers do it at once. Keeping the inode is
+    /// the point: replacing it would orphan every hardlink `link_dir` holds and let the next
+    /// garbage collection strip the file from the snapshots using it, whereas the rewrite
+    /// repairs all of them at once.
     pub(crate) fn add_file(
         &self,
         data: &[u8],
         checksums: &CheckSums,
         sync: bool,
     ) -> Result<(), Error> {
-        if self.pool.contains(checksums) {
-            return Ok(());
+        let csum_paths = self.pool.get_checksum_paths(checksums)?;
+
+        // A repair writes over content that older snapshots already link, so `data` has to
+        // match every digest it gets stored under, not only the one the caller checked. A
+        // reference carrying the SHA512 of one file and the SHA256 of another passes the
+        // download check on the first and would otherwise be written over the second one's
+        // entry. Only paid for when an entry exists, publishing never touches existing content.
+        if csum_paths.iter().any(|path| path.exists()) {
+            verify_all_checksums(checksums, data)
+                .map_err(|err| format_err!("refusing to repair pool entry - {err}"))?;
         }
 
-        let mut csum_paths = self.pool.get_checksum_paths(checksums)?.into_iter();
+        let mut csum_paths = csum_paths.into_iter();
         let first = csum_paths
             .next()
             .ok_or_else(|| format_err!("Failed to determine first checksum path"))?;
 
-        ensure_parent_dir_exists(&first)?;
-        publish_pool_file_exclusive(&first, data, sync)?;
+        if !self.repair_or_replace(&first, data, None, sync)? {
+            ensure_parent_dir_exists(&first)?;
+            publish_pool_file_exclusive(&first, data, sync)?;
+        }
         for target in csum_paths {
+            if self.repair_or_replace(&target, data, Some(&first), sync)? {
+                continue;
+            }
             ensure_parent_dir_exists(&target)?;
             match hard_link(&first, &target) {
                 Ok(()) => {}
@@ -450,6 +522,55 @@ impl PoolLockGuard<'_> {
         }
 
         Ok(())
+    }
+
+    /// Bring an existing pool name at `target` in line with `data` like [`repair_pool_file`],
+    /// and replace it if it is misfiled. `source` is a pool name holding the data already,
+    /// which a replacement links rather than holding the data in an inode of its own.
+    ///
+    /// Returns whether `target` holds the data now. `Ok(false)` means the caller still has to
+    /// publish it.
+    fn repair_or_replace(
+        &self,
+        target: &Path,
+        data: &[u8],
+        source: Option<&Path>,
+        sync: bool,
+    ) -> Result<bool, Error> {
+        match repair_pool_file(target, data, sync)? {
+            PoolEntry::Present => Ok(true),
+            PoolEntry::Missing => Ok(false),
+            PoolEntry::Misfiled(_) => self.replace_misfiled(target, data, source, sync),
+        }
+    }
+
+    /// Replace `target`, found to be a misfiled name, for
+    /// [`repair_or_replace`](Self::repair_or_replace).
+    ///
+    /// Shared holders adding the same file can find the same misfiled name at once. One replacing
+    /// it after another has done so already would drop the inode the snapshot of the other one
+    /// links, which garbage collection then deletes as an orphan. So this decides again under a
+    /// lock of its own, which every replacement holds.
+    fn replace_misfiled(
+        &self,
+        target: &Path,
+        data: &[u8],
+        source: Option<&Path>,
+        sync: bool,
+    ) -> Result<bool, Error> {
+        let _lock = self.pool.lock_replacement()?;
+        match repair_pool_file(target, data, sync)? {
+            PoolEntry::Present => Ok(true),
+            PoolEntry::Missing => Ok(false),
+            PoolEntry::Misfiled(owner) => {
+                eprintln!(
+                    "Pool file {target:?} holds the content of {owner:?}, replacing the wrong name \
+                     instead of repairing the file"
+                );
+                replace_pool_name(target, data, source, sync)?;
+                Ok(true)
+            }
+        }
     }
 
     /// Links previously added file into `path` (relative to `link_dir`). Missing parent
@@ -562,7 +683,7 @@ impl PoolLockGuard<'_> {
                 return Ok(());
             }
             let path = entry.into_path();
-            if path == self.lock_path() {
+            if self.is_lock_path(&path) {
                 return Ok(());
             }
 
@@ -863,6 +984,13 @@ pub(crate) fn verify_all_checksums(checksums: &CheckSums, data: &[u8]) -> Result
     Ok(())
 }
 
+/// A name for a temporary file, unique within this process and among processes.
+fn tmp_file_name(suffix: &str) -> String {
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let counter = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!(".tmp.{}.{counter}.{suffix}", std::process::id())
+}
+
 fn link_file_do(source: &Path, target: &Path) -> Result<bool, Error> {
     ensure_parent_dir_exists(target)?;
     if !source.exists() {
@@ -895,6 +1023,115 @@ fn ensure_parent_dir_exists(path: &Path) -> Result<(), Error> {
     create_path(parent, None, None).map(|_| ())
 }
 
+/// What a pool name holds, compared with the content it should hold.
+enum PoolEntry {
+    /// Nothing, the name does not exist.
+    Missing,
+    /// The content, possibly after a repair in place.
+    Present,
+    /// The content of the other pool file named by the path, see [`filed_elsewhere`].
+    Misfiled(PathBuf),
+}
+
+/// Bring an existing pool file at `target` in line with `data`, keeping its inode.
+///
+/// Every hardlink under `link_dir` shares this inode, so writing through it repairs each
+/// snapshot that references the file. Unlinking and republishing instead would leave those
+/// hardlinks pointing at an inode the pool no longer knows, which garbage collection then
+/// deletes out of snapshots that were never part of the operation.
+///
+/// The exception is an inode that holds another valid pool file, see [`filed_elsewhere`]. It is
+/// left alone and reported as misfiled then, only its wrong name may be replaced.
+///
+/// The data is written before the file is truncated to its new length, so a reader racing the
+/// repair sees either old or new bytes in the overlapping range but never a file that briefly
+/// went empty.
+fn repair_pool_file(target: &Path, data: &[u8], sync: bool) -> Result<PoolEntry, Error> {
+    let meta = match std::fs::metadata(target) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(PoolEntry::Missing),
+        Err(err) => bail!("Failed to stat pool file {target:?} - {err}"),
+    };
+
+    // Identical content, the common case of another writer having published it a moment ago, can
+    // only come with the same size. An unreadable file is as damaged as one with the wrong content.
+    let mut current = None;
+    if meta.len() == data.len() as u64 {
+        match std::fs::read(target) {
+            Ok(content) if content == data => return Ok(PoolEntry::Present),
+            Ok(content) => current = Some(content),
+            Err(_) => {}
+        }
+    }
+
+    // A repair has to know whose content it would overwrite.
+    if let Ok(Some(owner)) = filed_elsewhere(target, current.as_deref(), &meta) {
+        return Ok(PoolEntry::Misfiled(owner));
+    }
+
+    eprintln!("Repairing damaged pool file {target:?} in place");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(target)
+        .map_err(|err| format_err!("Failed to open pool file {target:?} for repair - {err}"))?;
+    file.write_all(data)
+        .map_err(|err| format_err!("Failed to repair pool file {target:?} - {err}"))?;
+    file.set_len(data.len() as u64)
+        .map_err(|err| format_err!("Failed to truncate pool file {target:?} - {err}"))?;
+    if sync {
+        file.sync_all()
+            .map_err(|err| format_err!("Failed to sync repaired pool file {target:?} - {err}"))?;
+    }
+
+    Ok(PoolEntry::Present)
+}
+
+/// The other pool name of the inode at `target`, if its content is correctly filed under that
+/// name. `current` is that content if the caller has read it already, otherwise the file is
+/// hashed as it is read, without holding all of it in memory.
+///
+/// Such an inode is not damaged but misfiled: `target` is a wrong extra name for a valid file.
+/// Versions before the pool checked every digest could create these from inconsistent metadata,
+/// adding the SHA256 name of one file to the inode of another whose SHA512 had verified. Writing
+/// the data for `target` into it would overwrite that other file in every snapshot linking it.
+fn filed_elsewhere(
+    target: &Path,
+    current: Option<&[u8]>,
+    meta: &Metadata,
+) -> std::io::Result<Option<PathBuf>> {
+    let Some(pool_dir) = target.parent().and_then(Path::parent) else {
+        return Ok(None);
+    };
+    let (sha256, sha512) = match current {
+        Some(content) => (openssl::sha::sha256(content), openssl::sha::sha512(content)),
+        None => {
+            let mut file = File::open(target)?;
+            let mut sha256 = openssl::sha::Sha256::new();
+            let mut sha512 = openssl::sha::Sha512::new();
+            let mut buf = vec![0u8; 1024 * 1024];
+            loop {
+                let len = std::io::Read::read(&mut file, &mut buf)?;
+                if len == 0 {
+                    break;
+                }
+                sha256.update(&buf[..len]);
+                sha512.update(&buf[..len]);
+            }
+            (sha256.finish(), sha512.finish())
+        }
+    };
+    let candidates = [
+        pool_dir.join("sha512").join(hex::encode(sha512)),
+        pool_dir.join("sha256").join(hex::encode(sha256)),
+    ];
+    Ok(candidates.into_iter().find(|path| {
+        path != target
+            && std::fs::metadata(path).is_ok_and(|other| {
+                other.st_dev() == meta.st_dev() && other.st_ino() == meta.st_ino()
+            })
+    }))
+}
+
 /// Atomically publish `data` at `target`, leaving any pre-existing inode alone.
 ///
 /// Writes to a unique tempfile in the same directory and then `link(2)`s it to `target`.
@@ -904,8 +1141,6 @@ fn ensure_parent_dir_exists(path: &Path) -> Result<(), Error> {
 /// `replace_file` (tempfile + `rename(2)`) would unconditionally rotate the inode and turn
 /// those hardlinks into orphans for the next GC.
 fn publish_pool_file_exclusive(target: &Path, data: &[u8], sync: bool) -> Result<(), Error> {
-    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
     let parent = target
         .parent()
         .ok_or_else(|| format_err!("pool path {target:?} has no parent"))?;
@@ -913,9 +1148,7 @@ fn publish_pool_file_exclusive(target: &Path, data: &[u8], sync: bool) -> Result
         .file_name()
         .ok_or_else(|| format_err!("pool path {target:?} has no file name"))?
         .to_string_lossy();
-    let pid = std::process::id();
-    let counter = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".tmp.{pid}.{counter}.{target_name}"));
+    let tmp_path = parent.join(tmp_file_name(&target_name));
 
     let result = (|| -> Result<(), Error> {
         let mut tmp = std::fs::OpenOptions::new()
@@ -942,6 +1175,49 @@ fn publish_pool_file_exclusive(target: &Path, data: &[u8], sync: bool) -> Result
 
     let _ = std::fs::remove_file(&tmp_path);
     result
+}
+
+/// Atomically replace the pool name `target` by a name for `data`, so that the name never goes
+/// missing: a link to `source` if given, or a new file with the data.
+///
+/// Unlike [`publish_pool_file_exclusive`] this replaces what `target` holds, which must only
+/// happen with the replacement lock held, after deciding that the name is misfiled.
+fn replace_pool_name(
+    target: &Path,
+    data: &[u8],
+    source: Option<&Path>,
+    sync: bool,
+) -> Result<(), Error> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| format_err!("pool path {target:?} has no parent"))?;
+    let target_name = target
+        .file_name()
+        .ok_or_else(|| format_err!("pool path {target:?} has no file name"))?
+        .to_string_lossy();
+    let tmp_path = parent.join(tmp_file_name(&target_name));
+
+    let result = (|| -> Result<(), Error> {
+        match source {
+            Some(source) => hard_link(source, &tmp_path)?,
+            None => {
+                let mut tmp = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o644)
+                    .open(&tmp_path)?;
+                tmp.write_all(data)?;
+                if sync {
+                    tmp.sync_all()?;
+                }
+            }
+        }
+        std::fs::rename(&tmp_path, target)?;
+        Ok(())
+    })();
+
+    let _ = std::fs::remove_file(&tmp_path);
+    result.map_err(|err| format_err!("Failed to replace misfiled pool name {target:?} - {err}"))
 }
 
 impl Deref for PoolLockGuard<'_> {
@@ -1036,6 +1312,242 @@ mod tests {
         assert!(!pool_file.exists(), "orphaned pool inode must be collected");
         assert_eq!(count, 1, "gc must count the reclaimed file");
         assert_eq!(freed as usize, data.len(), "gc must report the freed bytes");
+    }
+
+    /// Repairing corrupt content must write through the existing inode. Replacing it would turn
+    /// every hardlink already in `link_dir` into an orphan, so the next garbage collection would
+    /// delete the file out of snapshots that had nothing to do with the repair.
+    #[test]
+    fn test_add_file_repairs_corrupt_entry_in_place() {
+        let dir = TestDir::new();
+        let pool = dir.pool();
+        let data = b"the content this checksum stands for";
+        let csums = sha256_only(data);
+        pool.lock().unwrap().add_file(data, &csums, false).unwrap();
+
+        let old_snapshot = Path::new("2026-01-01T00:00:00Z/dists/foo");
+        pool.lock()
+            .unwrap()
+            .link_file(&csums, old_snapshot)
+            .unwrap();
+        let linked = pool.get_path(old_snapshot).unwrap();
+
+        let pool_file = pool_file_of(&pool, &csums);
+        let inode_before = std::fs::metadata(&pool_file).unwrap().ino();
+        std::fs::write(&pool_file, b"truncated").unwrap();
+        assert!(
+            !pool.lock().unwrap().contains_verified(&csums).unwrap(),
+            "the damage is detected"
+        );
+
+        pool.lock().unwrap().add_file(data, &csums, false).unwrap();
+
+        assert_eq!(
+            std::fs::metadata(&pool_file).unwrap().ino(),
+            inode_before,
+            "the repair must not rotate the inode"
+        );
+        assert_eq!(
+            std::fs::read(&linked).unwrap(),
+            data,
+            "the snapshot that linked the file is repaired along with the pool entry"
+        );
+        assert!(
+            pool.lock().unwrap().contains_verified(&csums).unwrap(),
+            "the repaired entry verifies again"
+        );
+
+        // and the repaired file must survive a collection, unlike a replaced inode would
+        let (count, _freed) = pool.lock().unwrap().gc().unwrap();
+        assert_eq!(count, 0, "nothing was orphaned by the repair");
+        assert!(linked.exists(), "the snapshot keeps its file");
+    }
+
+    /// Repairing an entry rewrites content that older snapshots link, so the data must match
+    /// every digest it is filed under. A reference carrying the SHA512 of one file and the
+    /// SHA256 of another passes `CheckSums::verify`, which stops at the SHA512, and must still
+    /// be refused before it can be written over the other file's entry.
+    #[test]
+    fn test_add_file_refuses_repair_with_mismatching_digest() {
+        let dir = TestDir::new();
+        let pool = dir.pool();
+        let good = b"the file an older snapshot depends on";
+        let good_csums = sha256_only(good);
+        pool.lock()
+            .unwrap()
+            .add_file(good, &good_csums, false)
+            .unwrap();
+        let old_snapshot = Path::new("2026-01-01T00:00:00Z/pool/good.deb");
+        pool.lock()
+            .unwrap()
+            .link_file(&good_csums, old_snapshot)
+            .unwrap();
+        let linked = pool.get_path(old_snapshot).unwrap();
+
+        let other = b"a different file with a forged SHA256";
+        let mixed = CheckSums {
+            sha512: Some(openssl::sha::sha512(other)),
+            sha256: good_csums.sha256,
+            ..Default::default()
+        };
+        assert!(
+            mixed.verify(other).is_ok(),
+            "the dependency accepts the data on the SHA512 alone"
+        );
+        assert!(
+            verify_all_checksums(&mixed, other).is_err(),
+            "checking every digest catches the forged SHA256"
+        );
+
+        let err = pool
+            .lock()
+            .unwrap()
+            .add_file(other, &mixed, false)
+            .expect_err("the repair must be refused");
+        assert!(
+            err.to_string().contains("SHA256 mismatch"),
+            "the refusal names the digest that failed: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&linked).unwrap(),
+            good,
+            "the older snapshot keeps its content"
+        );
+        let sha512_path = pool.get_checksum_paths(&mixed).unwrap()[0].clone();
+        assert!(
+            !sha512_path.exists(),
+            "nothing was published before the refusal either"
+        );
+    }
+
+    const MISFILED_VALID: &[u8] = b"a valid file an older snapshot depends on";
+    const MISFILED_OTHER: &[u8] = b"the other file, whose SHA256 name went onto the wrong inode";
+
+    /// Set up the SHA256 name of `MISFILED_OTHER` on the inode of `MISFILED_VALID`, which an
+    /// older snapshot links. Returns that snapshot's link, the misfiled name, and the checksums
+    /// the other file is added with.
+    fn misfile(pool: &Pool) -> (PathBuf, PathBuf, CheckSums) {
+        let valid_csums = CheckSums {
+            sha512: Some(openssl::sha::sha512(MISFILED_VALID)),
+            ..Default::default()
+        };
+        pool.lock()
+            .unwrap()
+            .add_file(MISFILED_VALID, &valid_csums, false)
+            .unwrap();
+        let old_snapshot = Path::new("2026-01-01T00:00:00Z/pool/valid.deb");
+        pool.lock()
+            .unwrap()
+            .link_file(&valid_csums, old_snapshot)
+            .unwrap();
+        let linked = pool.get_path(old_snapshot).unwrap();
+
+        let other_csums = CheckSums {
+            sha512: Some(openssl::sha::sha512(MISFILED_OTHER)),
+            sha256: Some(openssl::sha::sha256(MISFILED_OTHER)),
+            ..Default::default()
+        };
+        let misfiled = pool
+            .get_checksum_paths(&other_csums)
+            .unwrap()
+            .into_iter()
+            .find(|path| path.parent().unwrap().ends_with("sha256"))
+            .unwrap();
+        std::fs::create_dir_all(misfiled.parent().unwrap()).unwrap();
+        hard_link(pool_file_of(pool, &valid_csums), &misfiled).unwrap();
+        (linked, misfiled, other_csums)
+    }
+
+    /// A name an older version added for the wrong file, the SHA256 name of one file on the inode
+    /// of another whose SHA512 had verified, must not be repaired by writing through that inode:
+    /// it holds a valid file under its correct name, which every snapshot linking it would lose.
+    /// Only the wrong name gets a new inode.
+    #[test]
+    fn test_add_file_replaces_misfiled_name() {
+        let dir = TestDir::new();
+        let pool = dir.pool();
+        let (linked, misfiled, other_csums) = misfile(&pool);
+        let (valid, other) = (MISFILED_VALID, MISFILED_OTHER);
+
+        pool.lock_shared()
+            .unwrap()
+            .add_file(other, &other_csums, false)
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read(&linked).unwrap(),
+            valid,
+            "the older snapshot keeps the valid file"
+        );
+        assert_eq!(
+            std::fs::read(&misfiled).unwrap(),
+            other,
+            "the misfiled name holds its own content now"
+        );
+        assert_ne!(
+            std::fs::metadata(&misfiled).unwrap().ino(),
+            std::fs::metadata(&linked).unwrap().ino(),
+            "under an inode of its own"
+        );
+    }
+
+    /// Writers replacing the same misfiled name at once, under shared locks, must all succeed:
+    /// the name can vanish under each of them at any step, replaced by another one of them.
+    #[test]
+    fn test_concurrent_misfiled_replacement_is_safe() {
+        let dir = TestDir::new();
+        let pool = dir.pool();
+        let (linked, misfiled, other_csums) = misfile(&pool);
+
+        const WRITERS: usize = 8;
+        let barrier = std::sync::Barrier::new(WRITERS);
+        std::thread::scope(|s| {
+            for _ in 0..WRITERS {
+                let (pool, barrier, csums) = (&pool, &barrier, &other_csums);
+                s.spawn(move || {
+                    barrier.wait();
+                    pool.lock_shared()
+                        .unwrap()
+                        .add_file(MISFILED_OTHER, csums, false)
+                        .unwrap();
+                });
+            }
+        });
+
+        assert_eq!(std::fs::read(&linked).unwrap(), MISFILED_VALID);
+        assert_eq!(std::fs::read(&misfiled).unwrap(), MISFILED_OTHER);
+    }
+
+    /// A writer that found a name misfiled, but replaces it only after another one did and linked
+    /// the result into its snapshot, must leave that replacement alone. With a SHA256-only
+    /// reference there is no other name to link to, so replacing it again would drop the inode
+    /// the snapshot links, which garbage collection then deletes.
+    #[test]
+    fn test_late_misfiled_replacement_keeps_the_earlier_one() {
+        let dir = TestDir::new();
+        let pool = dir.pool();
+        let (linked, misfiled, _) = misfile(&pool);
+        let csums = sha256_only(MISFILED_OTHER);
+
+        let snapshot = Path::new("2026-02-01T00:00:00Z/pool/other.deb");
+        let locked = pool.lock_shared().unwrap();
+        locked.add_file(MISFILED_OTHER, &csums, false).unwrap();
+        locked.link_file(&csums, snapshot).unwrap();
+        // the slower writer goes on with the decision it made before the replacement
+        locked
+            .replace_misfiled(&misfiled, MISFILED_OTHER, None, false)
+            .unwrap();
+        drop(locked);
+
+        let snapshot = pool.get_path(snapshot).unwrap();
+        assert_eq!(
+            std::fs::metadata(&snapshot).unwrap().ino(),
+            std::fs::metadata(&misfiled).unwrap().ino(),
+            "the snapshot still links the pool file"
+        );
+        pool.lock().unwrap().gc().unwrap();
+        assert_eq!(std::fs::read(&snapshot).unwrap(), MISFILED_OTHER);
+        assert_eq!(std::fs::read(&linked).unwrap(), MISFILED_VALID);
     }
 
     /// Concurrent publishers of the same checksum under shared locks must all succeed - the
