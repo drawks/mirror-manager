@@ -17,7 +17,7 @@ use proxmox_sys::fs::{create_path, file_get_contents};
 
 use crate::config::{MirrorConfig, SkipConfig, SubscriptionKey, WeakCryptoConfig};
 use crate::helpers::http;
-use crate::pool::Pool;
+use crate::pool::{Pool, verify_all_checksums};
 use crate::snapshot_name::{
     atomic_update_symlink, create_named_symlink, ensure_path_usable_as_symlink,
     fixup_latest_symlink_for_removal, list_snapshot_names, validate_symlink_name,
@@ -311,8 +311,10 @@ fn fetch_repo_file(
     let mut data = Vec::new();
     reader.read_to_end(&mut data)?;
 
+    // Every digest, not only the strongest: the data is stored under each of them, and a
+    // reference whose digests disagree with each other must not reach the pool at all.
     if let Some(checksums) = checksums {
-        checksums.verify(&data)?;
+        verify_all_checksums(checksums, &data)?;
     }
 
     Ok(FetchResult {
@@ -435,6 +437,38 @@ fn fetch_release(
     }))
 }
 
+/// Decompress `raw` according to `compression`, copying it unchanged for `None`.
+///
+/// With the `expected` size from a reference, the output is allocated up front, and stops one
+/// byte past that size: more data cannot match the reference anyway, and the cap keeps a damaged
+/// or hostile file from growing the buffer without bound.
+fn decompress(
+    raw: &[u8],
+    compression: Option<CompressionType>,
+    expected: Option<usize>,
+) -> Result<Vec<u8>, Error> {
+    const MAX_PREALLOCATION: usize = 512 * 1024 * 1024;
+    let mut buf = Vec::with_capacity(expected.unwrap_or(0).min(MAX_PREALLOCATION));
+    let limit = expected.map_or(u64::MAX, |size| size as u64 + 1);
+    match compression {
+        None => buf.extend_from_slice(raw),
+        Some(CompressionType::Gzip) => {
+            GzDecoder::new(raw).take(limit).read_to_end(&mut buf)?;
+        }
+        Some(CompressionType::Bzip2) => {
+            bzip2::read::BzDecoder::new(raw)
+                .take(limit)
+                .read_to_end(&mut buf)?;
+        }
+        Some(CompressionType::Lzma) | Some(CompressionType::Xz) => {
+            xz2::read::XzDecoder::new_multi_decoder(raw)
+                .take(limit)
+                .read_to_end(&mut buf)?;
+        }
+    }
+    Ok(buf)
+}
+
 /// Helper to fetch an index file referenced by a `ReleaseFile`.
 ///
 /// Since these usually come in compressed and uncompressed form, with the latter often not
@@ -458,18 +492,48 @@ fn fetch_index_file(
     if let Some(uncompressed) = uncompressed {
         let uncompressed_path = get_dist_path(&config.repository, prefix, &uncompressed.path);
 
-        // Hold one shared lock across the contains-check + read + both link operations so
-        // a concurrent exclusive GC cannot remove the pool entry between the check and use.
+        // Hold one shared lock across the checks, the reads and both link operations so a
+        // concurrent exclusive GC cannot remove a pool entry between the check and its use.
         let locked = config.pool.lock_shared()?;
         if locked.contains(&reference.checksums) && locked.contains(&uncompressed.checksums) {
-            let data = locked.get_contents(&uncompressed.checksums, config.verify)?;
-
-            if dry_run {
-                return Ok(FetchResult { data, fetched: 0 });
+            // Both forms are linked into the snapshot, so both get the configured check.
+            if config.verify {
+                locked.get_contents(&uncompressed.checksums, true)?;
             }
-            // Ensure they're linked at current path
-            locked.link_file(&reference.checksums, &path)?;
-            locked.link_file(&uncompressed.checksums, &uncompressed_path)?;
+            // Only package indices decide what gets mirrored, and only their data is used. Any
+            // other index, like the Contents ones of hundreds of megabytes, is linked as the pool
+            // has it, rather than decompressed and checked on every run.
+            let data = if reference.file_type.is_package_index() {
+                // Hold the stored compressed copy against the uncompressed reference like a
+                // download: a failed run, a dry run or another mirror of the repository may have
+                // cached a new compressed index next to a stale uncompressed entry.
+                let raw = locked.get_contents(&reference.checksums, config.verify)?;
+                let data = decompress(
+                    &raw,
+                    reference.file_type.compression(),
+                    Some(uncompressed.size),
+                )?;
+                verify_all_checksums(&uncompressed.checksums, &data).map_err(|err| {
+                    format_err!(
+                        "decompressed '{}' does not match the repository's reference for '{}' - \
+                         {err}",
+                        reference.path,
+                        uncompressed.path
+                    )
+                })?;
+                data
+            } else {
+                if config.verify {
+                    locked.get_contents(&reference.checksums, true)?;
+                }
+                Vec::new()
+            };
+
+            if !dry_run {
+                // Ensure they're linked at current path
+                locked.link_file(&reference.checksums, &path)?;
+                locked.link_file(&uncompressed.checksums, &uncompressed_path)?;
+            }
             return Ok(FetchResult { data, fetched: 0 });
         }
     }
@@ -505,31 +569,28 @@ fn fetch_index_file(
         })
         .ok_or_else(|| format_err!("Failed to retrieve {}", reference.path))??;
 
-    let mut buf = Vec::new();
-    let raw = res.data_ref();
-
-    let decompressed = match reference.file_type.compression() {
-        None => raw,
-        Some(CompressionType::Gzip) => {
-            let mut gz = GzDecoder::new(raw);
-            gz.read_to_end(&mut buf)?;
-            &buf[..]
-        }
-        Some(CompressionType::Bzip2) => {
-            let mut bz = bzip2::read::BzDecoder::new(raw);
-            bz.read_to_end(&mut buf)?;
-            &buf[..]
-        }
-        Some(CompressionType::Lzma) | Some(CompressionType::Xz) => {
-            let mut xz = xz2::read::XzDecoder::new_multi_decoder(raw);
-            xz.read_to_end(&mut buf)?;
-            &buf[..]
-        }
-    };
     let res = FetchResult {
-        data: decompressed.to_owned(),
+        data: decompress(
+            res.data_ref(),
+            reference.file_type.compression(),
+            uncompressed.map(|uncompressed| uncompressed.size),
+        )?,
         fetched: res.fetched,
     };
+
+    // The download was verified against its own reference. The uncompressed one is a separate
+    // entry in the Release file that nothing forces to agree with it, and the data is stored
+    // and returned under that reference: a repository listing a stale uncompressed digest would
+    // otherwise get the new content filed under the old one's name.
+    if let Some(uncompressed) = uncompressed {
+        verify_all_checksums(&uncompressed.checksums, res.data_ref()).map_err(|err| {
+            format_err!(
+                "decompressed '{}' does not match the repository's reference for '{}' - {err}",
+                reference.path,
+                uncompressed.path
+            )
+        })?;
+    }
 
     if dry_run {
         return Ok(res);
@@ -538,7 +599,7 @@ fn fetch_index_file(
     let locked = &config.pool.lock_shared()?;
     if let Some(uncompressed) = uncompressed {
         if !locked.contains(&uncompressed.checksums) {
-            locked.add_file(decompressed, &uncompressed.checksums, config.sync)?;
+            locked.add_file(res.data_ref(), &uncompressed.checksums, config.sync)?;
         }
 
         // Ensure it's linked at current path

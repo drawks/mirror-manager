@@ -134,7 +134,7 @@ impl Pool {
 
         let data = file_get_contents(source)?;
         if verify {
-            checksums.verify(&data)?
+            verify_all_checksums(checksums, &data)?
         };
         Ok(data)
     }
@@ -829,6 +829,38 @@ impl PoolLockGuard<'_> {
             })?;
         Ok(file_list)
     }
+}
+
+/// Verify `data` against every secure digest in `checksums`, not only the strongest one.
+///
+/// `CheckSums::verify` stops at the first digest it trusts, which is enough to accept a download
+/// but not to store it: the pool files the data under each digest it is given, so all of them
+/// have to match before the data may be written under their names.
+pub(crate) fn verify_all_checksums(checksums: &CheckSums, data: &[u8]) -> Result<(), Error> {
+    if !checksums.is_secure() {
+        bail!("no SHA256 or SHA512 checksum to verify against");
+    }
+    if let Some(expected) = checksums.sha512 {
+        let digest = openssl::sha::sha512(data);
+        if digest != expected {
+            bail!(
+                "SHA512 mismatch: {} != {}",
+                hex::encode(digest),
+                hex::encode(expected)
+            );
+        }
+    }
+    if let Some(expected) = checksums.sha256 {
+        let digest = openssl::sha::sha256(data);
+        if digest != expected {
+            bail!(
+                "SHA256 mismatch: {} != {}",
+                hex::encode(digest),
+                hex::encode(expected)
+            );
+        }
+    }
+    Ok(())
 }
 
 fn link_file_do(source: &Path, target: &Path) -> Result<bool, Error> {

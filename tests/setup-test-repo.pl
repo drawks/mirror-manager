@@ -9,10 +9,19 @@
 # Usage:
 #   setup-test-repo.pl <output-dir>
 #     Create the repository from scratch.
+#   setup-test-repo.pl <output-dir> --add-package <name> <version>
+#     Add a package to an existing repository and re-sign it, reusing its key. Used to make a
+#     later snapshot differ from an earlier one.
 #   setup-test-repo.pl <output-dir> --add-source <name> <version>
-#     Add a source package (dsc, orig and debian tarball) to an existing repository and re-sign
-#     it, reusing its key. Two versions with the same upstream part share one orig tarball, like
-#     in a real archive.
+#     Add a source package (dsc, orig and debian tarball) and regenerate the Sources index. Two
+#     versions with the same upstream part share one orig tarball, like in a real archive.
+#
+# Modifiers for either of the two, to produce metadata that is signed but inconsistent:
+#   --stale-uncompressed-index
+#     Keep the previous Release entries for the uncompressed Packages index, so its digest no
+#     longer matches what the freshly generated compressed one decompresses to.
+#   --forge-sha256 <package> <hex>
+#     Replace the SHA256 of a binary package in the Packages index, keeping its SHA512.
 
 use v5.36;
 
@@ -23,15 +32,23 @@ use File::Temp qw(tempdir);
 
 use PVE::Tools qw(run_command file_set_contents file_get_contents);
 
-my $usage = "Usage: $0 <output-dir> [--add-source <name> <version>]\n";
+my $usage = "Usage: $0 <output-dir>"
+    . " [--add-package <name> <version> | --add-source <name> <version>]"
+    . " [--stale-uncompressed-index] [--forge-sha256 <package> <hex>]\n";
 my $outdir = shift @ARGV // die $usage;
 
-my ($add_name, $add_version);
+my ($add_name, $add_version, $add_source, $stale_uncompressed_index, %forge_sha256);
 while (@ARGV) {
     my $flag = shift @ARGV;
-    if ($flag eq '--add-source') {
+    if ($flag eq '--add-package' || $flag eq '--add-source') {
         $add_name = shift @ARGV // die "$flag requires <name> <version>\n";
         $add_version = shift @ARGV // die "$flag requires <name> <version>\n";
+        $add_source = $flag eq '--add-source';
+    } elsif ($flag eq '--stale-uncompressed-index') {
+        $stale_uncompressed_index = 1;
+    } elsif ($flag eq '--forge-sha256') {
+        my $package = shift @ARGV // die "--forge-sha256 requires <package> <hex>\n";
+        $forge_sha256{$package} = shift @ARGV // die "--forge-sha256 requires <package> <hex>\n";
     } else {
         die "unknown option '$flag'\n$usage";
     }
@@ -210,6 +227,12 @@ sub regenerate_repo() {
         my ($file) = $stanza =~ /^Filename: (\S+)/m;
         my $sha512 = sha512_hex(file_get_contents("$repo_dir/$file"));
         $stanza =~ s/^(SHA256: \S+)$/$1\nSHA512: $sha512/m or die "no SHA256 line for $package\n";
+        # Advertise a foreign SHA256 for a package while its SHA512 stays correct. A download
+        # that is only checked against the strongest digest passes, yet the data does not
+        # belong under the SHA256 the index gives for it.
+        if (defined($forge_sha256{$package})) {
+            $stanza =~ s/^SHA256: \S+/SHA256: $forge_sha256{$package}/m;
+        }
     }
     file_set_contents("$repo_dir/$packages_rel", join("\n\n", @stanzas));
     run_command(['gzip', '-9', '-f', '-k', "$dist_dir/Packages"], quiet => 1);
@@ -222,7 +245,17 @@ sub regenerate_repo() {
     }
 
     my $release_path = "$repo_dir/dists/$suite/Release";
-    file_set_contents($release_path, generate_release("$repo_dir/dists/$suite"));
+    my $previous_release = -f $release_path ? file_get_contents($release_path) : '';
+    my $release = generate_release("$repo_dir/dists/$suite");
+    # Keep the old entries for the uncompressed index: the compressed one is new and correct,
+    # but what it decompresses to no longer matches the uncompressed reference next to it.
+    if ($stale_uncompressed_index) {
+        my @old = grep { m{ \Q$component\E/binary-\Q$arch\E/Packages$} }
+            split(/\n/, $previous_release);
+        die "no previous Release to take the stale entries from\n" if !@old;
+        $release =~ s{^ \S+ +\d+ \Q$component\E/binary-\Q$arch\E/Packages$}{shift @old}mge;
+    }
+    file_set_contents($release_path, $release);
 
     # sq refuses to overwrite, so clear the previous signatures first
     unlink("$release_path.gpg", "$repo_dir/dists/$suite/InRelease");
@@ -243,7 +276,11 @@ sub regenerate_repo() {
 }
 
 if (defined $add_name) {
-    create_source($add_name, $add_version);
+    if ($add_source) {
+        create_source($add_name, $add_version);
+    } else {
+        create_deb($add_name, $add_version, "Added package $add_name");
+    }
     regenerate_repo();
     print "Added $add_name $add_version to $repo_dir\n";
     exit 0;

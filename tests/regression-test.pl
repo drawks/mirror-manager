@@ -10,6 +10,7 @@
 use v5.36;
 
 use Cwd qw(abs_path);
+use Digest::SHA ();
 use File::Basename qw(dirname);
 use File::Path qw(make_path);
 use POSIX ();
@@ -79,6 +80,13 @@ sub pom_fails($args, $desc, $expect = undef) {
     cmp_ok($rc, '>', 0, $desc);
     like($out, $expect, "$desc - for the expected reason") if $expect;
     return $out;
+}
+
+sub add_package($name, $version) {
+    run_command(
+        ['perl', "$script_dir/setup-test-repo.pl", "$testdir/fixture", '--add-package', $name, $version],
+        quiet => 1,
+    );
 }
 
 my $http_pid;
@@ -578,6 +586,85 @@ subtest "config update" => sub {
     );
     unlike(pom_ok("config mirror show --id test-mirror --output-format json-pretty"),
         qr/skip-packages|request-timeout/, "neither changed anything");
+};
+
+subtest "inconsistent repository metadata cannot corrupt the pool" => sub {
+    # The pool is addressed by content, so data may only be filed under a digest it actually
+    # has. A signed Release or Packages index does not guarantee that on its own: its entries
+    # are independent of each other, and a stale or forged one would otherwise get data filed
+    # under the digest of other content.
+    pom_ok("config mirror update --id test-mirror --verify true");
+    $out = pom_ok("mirror snapshot list test-mirror");
+    my @all_snaps = $out =~ /^- (\S+)/mg;
+    my $latest = $all_snaps[-1];
+    my $index = "$mirror_dir/$latest/dists/testing/main/binary-amd64/Packages";
+    my $index_ino = (stat($index))[1];
+    my $index_good = PVE::Tools::file_get_contents($index);
+
+    # A new, correctly signed compressed index next to the old entry for the uncompressed one:
+    # what the download decompresses to has the old entry's name but not its content.
+    run_command(
+        [
+            'perl', "$script_dir/setup-test-repo.pl", "$testdir/fixture",
+            '--add-package', 'test-stale', '5.0-1', '--stale-uncompressed-index',
+        ],
+        quiet => 1,
+    );
+    advance_time();
+    pom_fails(
+        "mirror snapshot create test-mirror",
+        "an index that does not match its uncompressed reference fails the run",
+        qr/does not match the repository's reference for 'main\/binary-amd64\/Packages'/,
+    );
+    is(PVE::Tools::file_get_contents($index), $index_good, "the older snapshot's index is intact");
+    is((stat($index))[1], $index_ino, "and still the same inode");
+
+    # The failed run left the new compressed index in the pool, next to the stale entry for the
+    # uncompressed one, and so would a dry run or another mirror of the repository. Serving
+    # those two cached copies must not skip the check the download went through.
+    for my $what ('a dry run', 'a retry') {
+        advance_time();
+        pom_fails(
+            "mirror snapshot create test-mirror" . ($what eq 'a dry run' ? ' --dry-run' : ''),
+            "$what with both copies cached fails as well",
+            qr/does not match the repository's reference for 'main\/binary-amd64\/Packages'/,
+        );
+    }
+    is(PVE::Tools::file_get_contents($index), $index_good, "the older snapshot's index is intact");
+
+    add_package('test-stale', '5.0-2');
+    advance_time();
+    pom_ok("mirror snapshot create test-mirror");
+    pass("a consistent repository works again");
+
+    # A package advertising its own SHA512 next to the SHA256 of another package that is already
+    # in the pool. Checking the download against the strongest digest only would accept it under
+    # the other package's SHA256.
+    my ($foo) = grep { -f $_ } glob("$mirror_dir/$snap1/pool/main/test-foo_*.deb");
+    my $foo_good = PVE::Tools::file_get_contents($foo);
+    my $foo_ino = (stat($foo))[1];
+    run_command(
+        [
+            'perl', "$script_dir/setup-test-repo.pl", "$testdir/fixture",
+            '--add-package', 'test-mixed', '6.0-1',
+            '--forge-sha256', 'test-mixed', Digest::SHA::sha256_hex($foo_good),
+        ],
+        quiet => 1,
+    );
+    advance_time();
+    pom_fails(
+        "mirror snapshot create test-mirror",
+        "a package whose digests belong to different files fails the run",
+        qr/SHA(256|512) mismatch/,
+    );
+    is(PVE::Tools::file_get_contents($foo), $foo_good,
+        "the package whose SHA256 was forged onto another one is intact");
+    is((stat($foo))[1], $foo_ino, "and still the same inode");
+
+    add_package('test-mixed', '6.0-2');
+    advance_time();
+    pom_ok("mirror snapshot create test-mirror");
+    pom_ok("config mirror update --id test-mirror --verify false");
 };
 
 subtest "latest-symlink override on snapshot creation" => sub {
