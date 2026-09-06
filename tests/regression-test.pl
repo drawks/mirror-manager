@@ -1508,6 +1508,32 @@ subtest "config update rejects unusable latest-symlink changes" => sub {
     }
 };
 
+subtest "create-all processes the mirrors in id order" => sub {
+    # The configuration is a hash map, so without an imposed order the mirrors would be created,
+    # and summarized, in a different order from run to run. Four mirrors, so that an unordered
+    # run is next to impossible to pass three times by chance.
+    for my $id (qw(aaa-mirror bbb-mirror zzz-mirror)) {
+        pom_ok("config mirror add"
+            . " --id $id"
+            . " --repository '$repo'"
+            . " --key-path '$key'"
+            . " --architectures amd64"
+            . " --base-dir '$testdir/$id'"
+            . " --verify-mode size"
+            . " --sync false");
+    }
+    my @ids = ('aaa-mirror', 'bbb-mirror', 'test-mirror', 'zzz-mirror');
+    for (1 .. 3) {
+        $out = pom_ok("mirror snapshot create-all --dry-run");
+        my @created = $out =~ /^CREATING SNAPSHOT FOR '(\S+)'/mg;
+        is_deeply(\@created, \@ids, "the mirrors are created in id order");
+        my ($summary) = $out =~ /^SUMMARY:\n(.*)/ms;
+        my @summarized = $summary =~ /^(\S+-mirror): OK$/mg;
+        is_deeply(\@summarized, \@ids, "and summarized in that order");
+    }
+    pom_ok("config mirror remove --id $_ --remove-data true") for qw(aaa-mirror bbb-mirror zzz-mirror);
+};
+
 # no more snapshot creates needed, stop the HTTP server
 stop_http_server();
 
@@ -1596,6 +1622,58 @@ subtest "prune-all" => sub {
     $data = pom_json("mirror snapshot prune-all --keep-last 1 --gc");
     ok(exists $data->{gc}, "gc document present when --gc ran");
     is($data->{gc}{errors}, 0, "gc reports its own error count");
+
+    # The configuration is a hash map, so without an imposed order every all-mirrors command
+    # would process the mirrors, and attribute a shared pool to one of them, differently from
+    # run to run. A second mirror sorting first on the same pool pins the order.
+    pom_ok("config mirror add"
+        . " --id aaa-mirror"
+        . " --repository '$repo'"
+        . " --key-path '$key'"
+        . " --architectures amd64"
+        . " --base-dir '$base'"
+        . " --verify-mode size"
+        . " --sync false");
+    for (1 .. 3) {
+        $out = pom_ok("mirror gc");
+        my @order = $out =~ /^(\S+-mirror): /mg;
+        is_deeply(\@order, ['aaa-mirror', 'test-mirror'], "mirrors are collected in id order");
+        like($out, qr/^test-mirror: base dir .* already GCed/m,
+            "the shared pool is attributed to the first mirror by id");
+    }
+    $data = pom_json("mirror snapshot prune-all --keep-last 1 --gc");
+    is_deeply([map { $_->{id} } $data->{mirrors}->@*], ['aaa-mirror', 'test-mirror'],
+        "the prune-all document lists mirrors in id order");
+    is($data->{gc}{mirrors}[0]{id}, 'aaa-mirror', "and its collection is attributed the same way");
+
+    # The collection targets are deduplicated through a map of their own, so two mirrors on one
+    # pool cannot show whether the collection is ordered too. Mirrors on pools of their own,
+    # sorting between and after the existing ones.
+    for my $id (qw(bbb-mirror zzz-mirror)) {
+        pom_ok("config mirror add"
+            . " --id $id"
+            . " --repository '$repo'"
+            . " --key-path '$key'"
+            . " --architectures amd64"
+            . " --base-dir '$testdir/$id'"
+            . " --verify-mode size"
+            . " --sync false");
+    }
+    for (1 .. 3) {
+        $out = pom_ok("mirror snapshot prune-all --keep-last 1");
+        is_deeply([$out =~ /^Pruning '(\S+)'/mg],
+            ['aaa-mirror', 'bbb-mirror', 'test-mirror', 'zzz-mirror'],
+            "prune-all processes the mirrors in id order");
+        $out = pom_ok("mirror gc");
+        is_deeply([$out =~ /^(\S+-mirror): /mg],
+            ['aaa-mirror', 'bbb-mirror', 'test-mirror', 'zzz-mirror'],
+            "gc processes the mirrors in id order");
+        $data = pom_json("mirror snapshot prune-all --keep-last 1 --gc");
+        is_deeply([map { $_->{id} } $data->{gc}{mirrors}->@*],
+            ['aaa-mirror', 'bbb-mirror', 'zzz-mirror'],
+            "the pools are collected in the id order of the mirrors attributed to them");
+    }
+    pom_ok("config mirror remove --id $_ --remove-data true") for qw(aaa-mirror bbb-mirror zzz-mirror);
 };
 
 subtest "prune reports its work when garbage collection fails" => sub {

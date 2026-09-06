@@ -79,6 +79,16 @@ fn pool_dedup_key(base_dir: &str) -> PathBuf {
     std::fs::canonicalize(base_dir).unwrap_or_else(|_| PathBuf::from(base_dir))
 }
 
+/// All configured mirrors, sorted by id.
+///
+/// The configuration iterates a hash map, so without this every all-mirrors command would
+/// process, report and attribute shared pools to mirrors in an order that changes from run to run.
+fn configured_mirrors(config: &SectionConfigData) -> Result<Vec<MirrorConfig>, Error> {
+    let mut mirrors: Vec<MirrorConfig> = config.convert_to_typed_array("mirror")?;
+    mirrors.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    Ok(mirrors)
+}
+
 #[api(
     input: {
         properties: {
@@ -180,13 +190,13 @@ async fn create_snapshots(
     let config_path = get_config_path();
 
     let (section_config, _digest) = proxmox_offline_mirror::config::config(&config_path)?;
-    let mirror_ids: Vec<String> = section_config
-        .convert_to_typed_array::<MirrorConfig>("mirror")?
+    let mirror_ids: Vec<String> = configured_mirrors(&section_config)?
         .into_iter()
         .map(|mirror| mirror.id)
         .collect();
 
-    let mut results = HashMap::new();
+    // keyed by id, so the summary lists the mirrors in the order the run processed them
+    let mut results = BTreeMap::new();
 
     for mirror_id in mirror_ids {
         // Read the entry per mirror rather than keeping the array loaded at the start: this
@@ -270,7 +280,7 @@ async fn list_snapshots(id: Option<String>, param: Value) -> Result<(), Error> {
     let mirrors: Vec<MirrorConfig> = if let Some(id) = id {
         vec![config.lookup("mirror", &id)?]
     } else {
-        config.convert_to_typed_array("mirror")?
+        configured_mirrors(&config)?
     };
 
     let mut res = BTreeMap::new();
@@ -451,7 +461,7 @@ async fn garbage_collect(id: Option<String>, param: Value) -> Result<(), Error> 
         let mut total_size = 0;
         let mut base_dirs = HashSet::new();
 
-        for mirror_config in config.convert_to_typed_array::<MirrorConfig>("mirror")? {
+        for mirror_config in configured_mirrors(&config)? {
             if base_dirs.insert(pool_dedup_key(&mirror_config.base_dir)) {
                 match mirror::gc(&mirror_config) {
                     Ok((count, size)) => {
@@ -896,8 +906,7 @@ async fn prune_all_snapshots(
     // Deduplicate GC by base dir: mirrors commonly share a base directory (and thus a pool),
     // and running GC once per mirror would re-walk the same tree N times.
     let mut gc_targets: HashMap<PathBuf, MirrorConfig> = HashMap::new();
-    let mirror_ids: Vec<String> = config
-        .convert_to_typed_array::<MirrorConfig>("mirror")?
+    let mirror_ids: Vec<String> = configured_mirrors(&config)?
         .into_iter()
         .map(|mirror| mirror.id)
         .collect();
@@ -939,6 +948,11 @@ async fn prune_all_snapshots(
         }
     }
 
+    // Deduplicated through a map, so collect in id order like the pruning above ran, rather
+    // than in whatever order the map hands out this time.
+    let mut gc_targets: Vec<MirrorConfig> = gc_targets.into_values().collect();
+    gc_targets.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+
     let mut gc_results = Vec::new();
     if dry_run {
         if text && !gc_targets.is_empty() {
@@ -948,7 +962,7 @@ async fn prune_all_snapshots(
             );
         }
     } else {
-        for mirror_config in gc_targets.values() {
+        for mirror_config in &gc_targets {
             if text {
                 println!(
                     "Running garbage collection on '{}'..",
@@ -972,9 +986,6 @@ async fn prune_all_snapshots(
             }
         }
     }
-
-    // convert_to_typed_array iterates a HashMap, so impose an order the document can promise
-    per_mirror.sort_unstable_by(|a, b| a.id.cmp(&b.id));
 
     if !text {
         let summary = PruneSummary {
@@ -1043,7 +1054,7 @@ async fn verify_pool(id: Option<String>, mode: Option<String>, param: Value) -> 
     let mirrors: Vec<MirrorConfig> = if let Some(id) = id {
         vec![config.lookup("mirror", &id)?]
     } else {
-        config.convert_to_typed_array("mirror")?
+        configured_mirrors(&config)?
     };
 
     let mut verified_dirs = HashSet::new();
