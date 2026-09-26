@@ -247,7 +247,7 @@ impl PoolLockGuard<'_> {
     /// - iterate over source pool links, add missing checksum files and links to target pool
     /// - iterate over target pool links, remove those which are not present in source pool
     /// - if links were removed in phase 3, run GC on target pool
-    pub(crate) fn sync_pool(&self, target: &Pool, verify: bool) -> Result<(), Error> {
+    pub(crate) fn sync_pool(&self, target: &Pool, verify: bool, sync: bool) -> Result<(), Error> {
         let target = target.lock()?;
 
         let (inode_map, total_link_count) = self.get_inode_csum_map()?;
@@ -282,7 +282,7 @@ impl PoolLockGuard<'_> {
                         }
                     } else {
                         let contents = self.get_contents(csum, verify)?;
-                        target.add_file(&contents, csum, verify)?;
+                        target.add_file(&contents, csum, sync)?;
 
                         added_count += 1;
                         added_size += contents.len();

@@ -403,7 +403,9 @@ pub fn sync(
         };
 
         let source_pool: Pool = pool(&mirror)?;
-        source_pool.lock()?.sync_pool(&target_pool, medium.verify)?;
+        source_pool
+            .lock()?
+            .sync_pool(&target_pool, medium.verify, medium.sync)?;
 
         state.mirrors.insert(mirror.id.clone(), mirror.into());
     }
