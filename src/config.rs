@@ -187,6 +187,25 @@ pub struct MirrorConfig {
     pub latest_symlink_name: Option<String>,
 }
 
+#[api]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+/// Optional mirror properties `config mirror update` can reset to their default.
+pub enum DeletableMirrorProperty {
+    /// Reset `ignore-errors`.
+    IgnoreErrors,
+    /// Reset `skip-packages`.
+    SkipPackages,
+    /// Reset `skip-sections`.
+    SkipSections,
+    /// Reset `weak-crypto`.
+    WeakCrypto,
+    /// Reset `latest-symlink`.
+    LatestSymlink,
+    /// Reset `latest-symlink-name`.
+    LatestSymlinkName,
+}
+
 impl MirrorConfig {
     /// Returns the symlink name if the latest-symlink feature is enabled, or None if disabled.
     ///

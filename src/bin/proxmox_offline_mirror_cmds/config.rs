@@ -13,7 +13,7 @@ use proxmox_router::cli::{
 use proxmox_schema::{ApiType, ArraySchema, ReturnType, api, param_bail};
 
 use proxmox_offline_mirror::config::{
-    MediaConfig, MediaConfigUpdater, MirrorConfig, MirrorConfigUpdater,
+    DeletableMirrorProperty, MediaConfig, MediaConfigUpdater, MirrorConfig, MirrorConfigUpdater,
 };
 use proxmox_offline_mirror::mirror;
 use proxmox_offline_mirror::snapshot_name;
@@ -234,11 +234,23 @@ async fn remove_mirror(id: String, remove_data: bool, _param: Value) -> Result<V
                 type: MirrorConfigUpdater,
                 flatten: true,
             },
+            delete: {
+                description: "Properties to reset to their default.",
+                type: Array,
+                optional: true,
+                items: {
+                    type: DeletableMirrorProperty,
+                },
+            },
         },
     },
 )]
 /// Update mirror config entry.
-pub fn update_mirror(update: MirrorConfigUpdater, id: String) -> Result<(), Error> {
+pub fn update_mirror(
+    update: MirrorConfigUpdater,
+    delete: Option<Vec<DeletableMirrorProperty>>,
+    id: String,
+) -> Result<(), Error> {
     let config_file = get_config_path();
 
     let _lock = proxmox_offline_mirror::config::lock_config(&config_file)?;
@@ -252,6 +264,30 @@ pub fn update_mirror(update: MirrorConfigUpdater, id: String) -> Result<(), Erro
     // both the base directory and the symlink name.
     let old_config = data.clone();
     let old_name = old_config.get_latest_symlink_name().map(str::to_owned);
+
+    for property in delete.unwrap_or_default() {
+        // Which of the two was meant cannot be told, so refuse rather than silently pick one.
+        let also_set = match property {
+            DeletableMirrorProperty::IgnoreErrors => update.ignore_errors.is_some(),
+            DeletableMirrorProperty::SkipPackages => update.skip.skip_packages.is_some(),
+            DeletableMirrorProperty::SkipSections => update.skip.skip_sections.is_some(),
+            DeletableMirrorProperty::WeakCrypto => update.weak_crypto.is_some(),
+            DeletableMirrorProperty::LatestSymlink => update.latest_symlink.is_some(),
+            DeletableMirrorProperty::LatestSymlinkName => update.latest_symlink_name.is_some(),
+        };
+        if also_set {
+            let name = serde_json::to_value(property)?;
+            bail!("cannot set and delete {name} in the same update");
+        }
+        match property {
+            DeletableMirrorProperty::IgnoreErrors => data.ignore_errors = false,
+            DeletableMirrorProperty::SkipPackages => data.skip.skip_packages = None,
+            DeletableMirrorProperty::SkipSections => data.skip.skip_sections = None,
+            DeletableMirrorProperty::WeakCrypto => data.weak_crypto = None,
+            DeletableMirrorProperty::LatestSymlink => data.latest_symlink = None,
+            DeletableMirrorProperty::LatestSymlinkName => data.latest_symlink_name = None,
+        }
+    }
 
     if let Some(key_path) = update.key_path {
         data.key_path = key_path

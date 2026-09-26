@@ -90,6 +90,8 @@ For example, to change the symlink name to ``current``:
   proxmox-offline-mirror config mirror update --id debian-bookworm-security \
     --latest-symlink-name current
 
+Use ``--delete latest-symlink-name`` to restore the default name, ``last``.
+
 To disable the feature for a specific mirror and remove its symlink:
 
 .. code-block:: console

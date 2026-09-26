@@ -543,6 +543,27 @@ subtest "config update" => sub {
     # a no-op transition must not claim to have removed anything
     $out = pom_ok("config mirror update --id test-mirror --sync false");
     unlike($out, qr/symlink/, "an unrelated update says nothing about the symlink");
+
+    # Deleting a property returns it to its default, for the symlink name with the same move a
+    # rename does.
+    pom_ok("config mirror update --id test-mirror --latest-symlink-name current");
+    $out = pom_ok("config mirror update --id test-mirror --delete latest-symlink-name");
+    like($out, qr/Renamed 'current' symlink to 'last'/, "deleting the name moves the symlink back");
+    ok(-l "$mirror_dir/last" && !-l "$mirror_dir/current", "to the default name");
+    # later subtests expect the name set explicitly, as it was
+    pom_ok("config mirror update --id test-mirror --latest-symlink-name last");
+    pom_ok("config mirror update --id test-mirror --skip-packages 'nothing-*'");
+    pom_ok("config mirror update --id test-mirror --delete skip-packages");
+    unlike(pom_ok("config mirror show --id test-mirror --output-format json-pretty"),
+        qr/skip-packages/, "and removes a deleted property from the entry");
+
+    pom_fails(
+        "config mirror update --id test-mirror --skip-packages 'x-*' --delete skip-packages",
+        "setting and deleting a property at once is refused",
+        qr/cannot set and delete "skip-packages" in the same update/,
+    );
+    unlike(pom_ok("config mirror show --id test-mirror --output-format json-pretty"),
+        qr/skip-packages/, "which changed nothing");
 };
 
 subtest "latest-symlink override on snapshot creation" => sub {
