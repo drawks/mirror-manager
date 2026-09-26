@@ -10,7 +10,7 @@ use nix::libc;
 
 use proxmox_http::{HttpClient, client::sync::Client};
 use proxmox_schema::{ApiType, Schema};
-use proxmox_sys::fs::file_get_contents;
+use proxmox_sys::fs::{create_path, file_get_contents};
 
 use crate::config::{MirrorConfig, SkipConfig, SubscriptionKey, WeakCryptoConfig};
 use crate::helpers::http;
@@ -33,6 +33,24 @@ fn mirror_dir(config: &MirrorConfig) -> PathBuf {
 pub(crate) fn pool(config: &MirrorConfig) -> Result<Pool, Error> {
     let pool_dir = PathBuf::from(&config.base_dir).join(".pool");
     Pool::open(&mirror_dir(config), &pool_dir)
+}
+
+/// Recreate the link directory of a mirror whose pool directory exists but whose link directory
+/// is gone.
+///
+/// Garbage collection in older versions removed the link directory itself once it was empty,
+/// which also made every mirror removal with --remove-data fail after deleting the data and
+/// keep the configuration entry. An empty link directory is all such a mirror lacks. Only the
+/// operations that change a mirror put it back, snapshot creation, garbage collection and
+/// removal, so that reading commands and dry runs keep leaving the directory alone.
+fn restore_link_dir(config: &MirrorConfig) -> Result<(), Error> {
+    let pool_dir = PathBuf::from(&config.base_dir).join(".pool");
+    let link_dir = mirror_dir(config);
+    if pool_dir.is_dir() && !link_dir.exists() {
+        create_path(&link_dir, None, None)
+            .map_err(|err| format_err!("Failed to recreate link directory {link_dir:?} - {err}"))?;
+    }
+    Ok(())
 }
 
 /// `MirrorConfig`, but some fields converted/parsed into usable types.
@@ -446,6 +464,7 @@ pub fn init(config: &MirrorConfig) -> Result<(), Error> {
 
 /// Destroy a mirror (by destroying the corresponding pool's link dir followed by GC).
 pub fn destroy(config: &MirrorConfig) -> Result<(), Error> {
+    restore_link_dir(config)?;
     let pool: Pool = pool(config)?;
     pool.lock()?.destroy()?;
 
@@ -786,6 +805,9 @@ pub fn create_snapshot(
         None
     };
 
+    if !dry_run {
+        restore_link_dir(&config)?;
+    }
     let mut config: ParsedMirrorConfig = config.try_into()?;
     config.auth = auth;
 
@@ -1088,6 +1110,7 @@ pub fn remove_snapshot(config: &MirrorConfig, snapshot: &Snapshot) -> Result<(),
 
 /// Run a garbage collection on the underlying pool.
 pub fn gc(config: &MirrorConfig) -> Result<(usize, u64), Error> {
+    restore_link_dir(config)?;
     let pool: Pool = pool(config)?;
 
     pool.lock()?.gc()

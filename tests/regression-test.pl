@@ -249,6 +249,42 @@ subtest "garbage collection" => sub {
     ok(!-e $orphan, "gc collected the orphaned pool file");
 };
 
+subtest "a mirror without its link directory is restored" => sub {
+    # Garbage collection in older versions removed a mirror's link directory once it was empty,
+    # and so did every removal with --remove-data, which then failed and kept the entry. Such a
+    # mirror must neither fail the collection of all mirrors nor its own removal.
+    my $lbase = "$testdir/linkdir";
+    pom_ok("config mirror add"
+        . " --id linkdir-mirror"
+        . " --repository '$repo'"
+        . " --key-path '$key'"
+        . " --architectures amd64"
+        . " --base-dir '$lbase'"
+        . " --verify false"
+        . " --sync false");
+    rmdir("$lbase/linkdir-mirror") or die "rmdir: $!\n";
+    pom_ok("mirror gc");
+    ok(-d "$lbase/linkdir-mirror", "the collection put the link directory back");
+
+    rmdir("$lbase/linkdir-mirror") or die "rmdir: $!\n";
+    pom_ok("config mirror remove --id linkdir-mirror --remove-data true");
+    unlike(pom_ok("config mirror list"), qr/linkdir-mirror/, "and the removal went through");
+
+    # An operation running alongside the removal can put the link directory back, empty, which
+    # must not keep the mirror from being added again.
+    mkdir("$lbase/linkdir-mirror") or die "mkdir: $!\n";
+    pom_ok("config mirror add"
+        . " --id linkdir-mirror"
+        . " --repository '$repo'"
+        . " --key-path '$key'"
+        . " --architectures amd64"
+        . " --base-dir '$lbase'"
+        . " --verify false"
+        . " --sync false");
+    like(pom_ok("config mirror list"), qr/linkdir-mirror/, "an empty link directory is taken over");
+    pom_ok("config mirror remove --id linkdir-mirror --remove-data true");
+};
+
 subtest "dry run" => sub {
     $out = pom_ok("mirror snapshot create test-mirror --dry-run");
     unlike($out, qr/Rotating temp\. snapshot/, "dry run does not rotate");

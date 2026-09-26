@@ -36,9 +36,12 @@ pub(crate) struct PoolLockGuard<'lock> {
 impl Pool {
     /// Create a new pool by creating `pool_dir` and `link_dir`.
     ///
-    /// Pool dir can already exist, link dir must not exist before calling this function.
+    /// Pool dir can already exist, link dir must not exist before calling this function, or be
+    /// empty.
     pub(crate) fn create(link_dir: &Path, pool: &Path) -> Result<Self, Error> {
-        if link_dir.exists() {
+        // An empty one is taken over: it can be left behind by an operation that recreated it
+        // for a mirror that was being removed at the same time.
+        if link_dir.exists() && link_dir.read_dir()?.next().is_some() {
             bail!("Pool link dir {link_dir:?} already exists.");
         }
 
