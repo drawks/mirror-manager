@@ -3,7 +3,7 @@ use std::collections::{HashMap, hash_map::Entry};
 use std::fs::{File, Metadata, hard_link};
 use std::ops::Deref;
 use std::os::linux::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Error, bail, format_err};
 use nix::unistd;
@@ -151,8 +151,15 @@ impl Pool {
         path.starts_with(&self.pool_dir)
     }
 
+    /// Whether `path` lies below the link directory. `Path::starts_with` compares components as
+    /// they are, without resolving `..`, and the relative part comes from repository indices, so
+    /// anything but plain names in it is refused rather than trusted to stay inside.
     fn path_in_link_dir(&self, path: &Path) -> bool {
-        path.starts_with(&self.link_dir)
+        path.strip_prefix(&self.link_dir).is_ok_and(|relative| {
+            relative
+                .components()
+                .all(|component| matches!(component, Component::Normal(_)))
+        })
     }
 
     fn lock_path(&self) -> PathBuf {
@@ -766,5 +773,76 @@ impl Deref for PoolLockGuard<'_> {
 
     fn deref(&self) -> &Self::Target {
         self.pool
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    /// A throwaway directory that holds a pool's `link`/`pool` subtrees and removes itself on drop.
+    struct TestDir {
+        path: PathBuf,
+    }
+
+    impl TestDir {
+        fn new() -> Self {
+            static CTR: AtomicU64 = AtomicU64::new(0);
+            let n = CTR.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("pom-pool-test.{}.{n}", std::process::id()));
+            std::fs::create_dir_all(&path).unwrap();
+            TestDir { path }
+        }
+
+        fn pool(&self) -> Pool {
+            Pool::create(&self.path.join("link"), &self.path.join("pool")).unwrap()
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn sha256_only(data: &[u8]) -> CheckSums {
+        CheckSums {
+            sha256: Some(openssl::sha::sha256(data)),
+            ..Default::default()
+        }
+    }
+
+    /// Paths below the link directory come from repository indices, so one climbing out again
+    /// with `..` has to be refused like an absolute one, and nothing may be created outside.
+    #[test]
+    fn test_get_path_refuses_escaping_paths() {
+        let dir = TestDir::new();
+        let pool = dir.pool();
+        assert!(pool.get_path(Path::new("dists/testing/Release")).is_ok());
+        for escaping in [
+            "../escaped",
+            "dists/../../escaped",
+            "/etc/escaped",
+            "pool/../../pool/sha256/escaped",
+        ] {
+            assert!(
+                pool.get_path(Path::new(escaping)).is_err(),
+                "'{escaping}' must be refused"
+            );
+        }
+
+        let data = b"content a hostile index tries to place elsewhere";
+        let csums = sha256_only(data);
+        let locked = pool.lock().unwrap();
+        locked.add_file(data, &csums, false).unwrap();
+        assert!(
+            locked
+                .link_file(&csums, Path::new("../escaped/file"))
+                .is_err()
+        );
+        assert!(!dir.path.join("escaped").exists(), "nothing was created");
     }
 }
