@@ -268,6 +268,7 @@ pub fn update_mirror(
     for property in delete.unwrap_or_default() {
         // Which of the two was meant cannot be told, so refuse rather than silently pick one.
         let also_set = match property {
+            DeletableMirrorProperty::UseSubscription => update.use_subscription.is_some(),
             DeletableMirrorProperty::IgnoreErrors => update.ignore_errors.is_some(),
             DeletableMirrorProperty::SkipPackages => update.skip.skip_packages.is_some(),
             DeletableMirrorProperty::SkipSections => update.skip.skip_sections.is_some(),
@@ -280,6 +281,7 @@ pub fn update_mirror(
             bail!("cannot set and delete {name} in the same update");
         }
         match property {
+            DeletableMirrorProperty::UseSubscription => data.use_subscription = None,
             DeletableMirrorProperty::IgnoreErrors => data.ignore_errors = false,
             DeletableMirrorProperty::SkipPackages => data.skip.skip_packages = None,
             DeletableMirrorProperty::SkipSections => data.skip.skip_sections = None,
@@ -309,6 +311,9 @@ pub fn update_mirror(
     }
     if let Some(ignore_errors) = update.ignore_errors {
         data.ignore_errors = ignore_errors
+    }
+    if let Some(use_subscription) = update.use_subscription {
+        data.use_subscription = Some(use_subscription);
     }
 
     if let Some(skip_packages) = update.skip.skip_packages {

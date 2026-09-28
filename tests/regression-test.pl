@@ -557,6 +557,13 @@ subtest "config update" => sub {
     unlike(pom_ok("config mirror show --id test-mirror --output-format json-pretty"),
         qr/skip-packages/, "and removes a deleted property from the entry");
 
+    pom_ok("config mirror update --id test-mirror --use-subscription pve");
+    like(pom_ok("config mirror show --id test-mirror --output-format json-pretty"),
+        qr/"use-subscription": "pve"/, "an update sets use-subscription");
+    pom_ok("config mirror update --id test-mirror --delete use-subscription");
+    unlike(pom_ok("config mirror show --id test-mirror --output-format json-pretty"),
+        qr/use-subscription/, "and a deletion removes it again");
+
     pom_fails(
         "config mirror update --id test-mirror --skip-packages 'x-*' --delete skip-packages",
         "setting and deleting a property at once is refused",

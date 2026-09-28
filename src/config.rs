@@ -192,6 +192,8 @@ pub struct MirrorConfig {
 #[serde(rename_all = "kebab-case")]
 /// Optional mirror properties `config mirror update` can reset to their default.
 pub enum DeletableMirrorProperty {
+    /// Reset `use-subscription`.
+    UseSubscription,
     /// Reset `ignore-errors`.
     IgnoreErrors,
     /// Reset `skip-packages`.
