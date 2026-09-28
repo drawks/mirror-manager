@@ -489,7 +489,10 @@ impl PoolLockGuard<'_> {
         let progress_modulo = max(total_link_count / 50, 10) as usize;
         let mut last_progress = epoch_i64();
 
-        for link_entry in WalkDir::new(&self.pool.link_dir).into_iter() {
+        for link_entry in WalkDir::new(&self.pool.link_dir)
+            .into_iter()
+            .filter_entry(not_removal_leftover)
+        {
             let link_entry = link_entry?;
             if link_entry.file_type().is_symlink() {
                 continue;
@@ -877,9 +880,23 @@ impl PoolLockGuard<'_> {
             Ok(())
         };
 
+        // Leftovers of snapshot removals are removed as a whole before, see `mirror::gc`, and one
+        // still there could not be, so it would only fail the collection of everything else. The
+        // pool files it links stay, as they are still linked. A filter on the walk does not stop
+        // it from descending with `contents_first`, hence the check of the first path component.
         WalkDir::new(&self.pool.link_dir)
             .contents_first(true)
             .into_iter()
+            .filter(|entry| {
+                entry.as_ref().map_or(true, |entry| {
+                    !entry
+                        .path()
+                        .strip_prefix(&self.pool.link_dir)
+                        .ok()
+                        .and_then(|relative| relative.components().next())
+                        .is_some_and(|first| first.as_os_str().to_string_lossy().starts_with('.'))
+                })
+            })
             .try_for_each(|entry| handle_entry(entry, &mut count, &mut size, true))?;
         WalkDir::new(&self.pool.pool_dir)
             .into_iter()
@@ -1046,6 +1063,7 @@ impl PoolLockGuard<'_> {
 
         WalkDir::new(&self.link_dir)
             .into_iter()
+            .filter_entry(not_removal_leftover)
             .try_for_each(|entry| {
                 handle_entry(
                     entry,
@@ -1078,6 +1096,7 @@ impl PoolLockGuard<'_> {
         let mut file_list = Vec::new();
         WalkDir::new(&self.link_dir)
             .into_iter()
+            .filter_entry(not_removal_leftover)
             .try_for_each(|entry| -> Result<(), Error> {
                 let entry = entry?;
                 if entry.file_type().is_symlink() {
@@ -1092,6 +1111,13 @@ impl PoolLockGuard<'_> {
             })?;
         Ok(file_list)
     }
+}
+
+/// Whether a walk of a link directory enters `entry`. A hidden entry at the top is the leftover of
+/// a snapshot removal that could not delete all files, part of no snapshot any more, so it is
+/// neither synced to a medium nor listed there.
+fn not_removal_leftover(entry: &walkdir::DirEntry) -> bool {
+    entry.depth() != 1 || !entry.file_name().to_string_lossy().starts_with('.')
 }
 
 /// Verify `data` against every secure digest in `checksums`, not only the strongest one.

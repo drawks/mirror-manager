@@ -369,6 +369,11 @@ Space Management
 Removing snapshots, with ``mirror snapshot remove`` or by pruning without ``--gc``, does not free
 disk space by itself. Run ``mirror gc`` to delete the pool files that no snapshot uses anymore.
 
+Snapshot removal first renames the directory to ``.<snapshot>.removing`` before deleting its files.
+This prevents a partially deleted snapshot from appearing in listings or being copied to a medium.
+If deletion fails, for example because of a permission error, the command reports the cleanup error
+and exits with a nonzero status. Garbage collection retries deletion of the remaining files.
+
 Verifying Pool Integrity
 ------------------------
 

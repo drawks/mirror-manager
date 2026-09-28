@@ -453,8 +453,8 @@ fn is_false(b: &bool) -> bool {
 }
 
 const CLEANUP_ERRORS_SCHEMA: Schema = ArraySchema::new(
-    "Cleanup errors for a removed snapshot, such as failures to update the latest symlink. \
-     Omitted if cleanup succeeded.",
+    "Cleanup errors for a removed snapshot, such as failures to update the latest symlink or \
+     delete remaining files. Omitted if cleanup succeeded.",
     &StringSchema::new("Error message.").schema(),
 )
 .schema();
@@ -499,7 +499,7 @@ pub struct SnapshotRemovalSummary {
     /// Whether the latest symlink was removed because no older snapshot remains.
     #[serde(default, skip_serializing_if = "is_false")]
     pub latest_symlink_removed: bool,
-    /// Cleanup steps that failed although the snapshot directory was removed.
+    /// Cleanup steps that failed although the snapshot was removed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cleanup_errors: Vec<String>,
 }
@@ -659,7 +659,7 @@ pub struct PruneEntry {
     /// Why a snapshot selected for removal could not be removed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// Cleanup steps that failed although the snapshot directory was removed.
+    /// Cleanup steps that failed although the snapshot was removed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cleanup_errors: Vec<String>,
 }

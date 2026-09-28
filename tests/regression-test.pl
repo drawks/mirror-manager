@@ -1664,43 +1664,78 @@ subtest "removal reports what it could not clean up" => sub {
     like($data->{'cleanup-errors'}[0], qr/adjust 'last'/, "and lists the failed step");
     ok(!exists $data->{'latest-symlink'}, "without claiming a new symlink target");
 
-    # A removal that fails halfway leaves the directory behind, partially. Pruning then has to
-    # report the snapshot as still there, with the reason, and count only what is gone.
+    # A removal renames the snapshot to a hidden name before it deletes the files, so one that
+    # cannot delete all of them still removes the snapshot, and leaves behind only files nothing
+    # uses any more. Pruning has to count the snapshot as removed and report what is left.
     rmdir("$cdir/2026-99-99T99:99:99Z") or die "rmdir: $!\n";
-    make_path("$cdir/$newer", "$cdir/$older/dists");
-    PVE::Tools::file_set_contents("$cdir/$older/dists/Release", "stuck\n");
-    SKIP: {
-        skip "root can unlink from a read-only directory", 12 if $> == 0;
+    make_path("$cdir/$newer");
+    my $hidden = "$cdir/.$older.removing";
+    my $stuck = sub {
+        make_path("$cdir/$older/dists");
+        PVE::Tools::file_set_contents("$cdir/$older/dists/Release", "stuck\n");
         chmod(0555, "$cdir/$older/dists") or die "chmod: $!\n";
-        $out = pom_fails(
-            "mirror snapshot prune cleanup-mirror --keep-last 1",
-            "a removal that fails halfway fails the prune",
-            qr/1 error\(s\) while removing snapshots/,
-        );
-        like($out, qr/Removed 0 of 1 selected snapshot/, "the report counts nothing as removed");
+    };
+    SKIP: {
+        skip "root can unlink from a read-only directory", 19 if $> == 0;
+        $stuck->();
         $data = pom_json("mirror snapshot prune cleanup-mirror --keep-last 1", noerr => 1);
-        is($data->{removed}, 0, "the document counts nothing as removed either");
-        is($data->{errors}, 1, "and one error");
+        is($data->{removed}, 1, "a removal that cannot delete every file counts as done");
+        is($data->{errors}, 1, "with one error");
         my ($entry) = grep { $_->{snapshot} eq $older } $data->{mirrors}[0]{snapshots}->@*;
-        like($entry->{error}, qr/may be left partially removed/, "with the reason on the snapshot");
-        ok(-d "$cdir/$older", "which really is still there");
+        like(
+            $entry->{'cleanup-errors'}[0],
+            qr/some files of the removed snapshot are left/,
+            "with the reason on the snapshot",
+        );
+        ok(!-e "$cdir/$older", "the snapshot is gone");
+        ok(-d $hidden, "its remaining files are left under a hidden name");
+        unlike(pom_ok("mirror snapshot list cleanup-mirror"), qr/\Q$older\E/, "unlisted");
 
-        # The names and the latest symlink are moved off a snapshot before it is deleted, so
-        # neither serves a tree halfway through its removal, even when the removal then fails.
+        # A leftover that cannot be deleted yet must not fail the collection of the others, and
+        # neither may a directory next to the mirrors that cannot even be read.
+        mkdir("$cbase/lost+found") or die "mkdir: $!\n";
+        chmod(0, "$cbase/lost+found") or die "chmod: $!\n";
+        $out = pom_ok("mirror gc cleanup-mirror");
+        rmdir("$cbase/lost+found") or die "rmdir: $!\n";
+        like($out, qr/Failed to remove .*\Q.$older.removing\E/, "the collection names it");
+        chmod(0755, "$hidden/dists") or die "chmod: $!\n";
+        $out = pom_ok("mirror gc cleanup-mirror");
+        like($out, qr/Removing leftover .*\Q.$older.removing\E/, "and removes it once it can");
+        ok(!-e $hidden, "for good");
+
+        # The names and the latest symlink leave the snapshot before it goes, so that none of
+        # them points at files being deleted.
         my $oldest = '2025-12-31T00:00:00Z';
         make_path("$cdir/$oldest");
+        $stuck->();
         symlink($older, "$cdir/pinned") or die "symlink: $!\n";
         unlink("$cdir/last") or die "unlink: $!\n";
         symlink($older, "$cdir/last") or die "symlink: $!\n";
-        pom_fails(
+        $out = pom_fails(
             "mirror snapshot remove cleanup-mirror $older",
-            "a removal failing halfway fails",
-            qr/may be left partially removed/,
+            "a removal leaving files behind fails",
+            qr/removed snapshot \Q$older\E, but 1 cleanup step\(s\) failed/,
         );
-        ok(-d "$cdir/$older", "the snapshot is still there, partially");
-        ok(!-l "$cdir/pinned", "its name was removed before");
+        like($out, qr/are left in .* for the next garbage collection/,
+            "saying what becomes of them");
+        ok(!-e "$cdir/$older", "the snapshot is gone nonetheless");
+        ok(!-l "$cdir/pinned", "its name was removed");
         is(readlink("$cdir/last"), $oldest, "and the latest symlink moved to the older snapshot");
-        chmod(0755, "$cdir/$older/dists") or die "chmod: $!\n";
+
+        # a leftover of an earlier removal of the same snapshot does not get in the way
+        chmod(0755, "$hidden/dists") or die "chmod: $!\n";
+        make_path("$cdir/$older");
+        pom_ok("mirror snapshot remove cleanup-mirror $older");
+        ok(!-e "$cdir/$older" && !-e $hidden, "a stale leftover goes along with the snapshot");
+
+        # a snapshot that cannot even be renamed stays as it was, its names included
+        make_path("$cdir/$older");
+        symlink($older, "$cdir/pinned") or die "symlink: $!\n";
+        chmod(0555, $cdir) or die "chmod: $!\n";
+        pom_fails("mirror snapshot remove cleanup-mirror $older", "a removal that cannot start fails");
+        chmod(0755, $cdir) or die "chmod: $!\n";
+        ok(-d "$cdir/$older", "the snapshot is still there");
+        is(readlink("$cdir/pinned"), $older, "and so is its name");
     }
 
     pom_ok("config mirror remove --id cleanup-mirror --remove-data true");

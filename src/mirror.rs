@@ -206,10 +206,10 @@ fn restore_link_dir(config: &MirrorConfig) -> Result<(), Error> {
 
 /// Outcome of a snapshot removal, for callers reporting to the user.
 ///
-/// The snapshot directory is gone once this exists. Moving its names and the latest symlink off
-/// it beforehand can fail without stopping the removal. Such failures are reported here instead
-/// of as an error, so that a caller removing several snapshots can tell a snapshot that is still
-/// there from one that is gone but left a symlink behind.
+/// The snapshot is gone once this exists. Moving its names and the latest symlink off it
+/// beforehand, and deleting its files afterwards, can fail without undoing that. Such failures
+/// are reported here instead of as an error, so that a caller removing several snapshots can tell
+/// a snapshot that is still there from one that is gone but left something behind.
 pub struct SnapshotRemovalInfo {
     /// Snapshot names (pinned symlinks) removed along with their target.
     pub removed_names: Vec<String>,
@@ -218,10 +218,13 @@ pub struct SnapshotRemovalInfo {
     pub failed_names: Vec<(String, String)>,
     /// What happened to the auto-maintained latest symlink.
     pub latest_symlink: LatestSymlinkFixup,
+    /// Why deleting the files of the snapshot failed, if it did. They are left behind under a
+    /// hidden name, which the next garbage collection removes.
+    pub leftover: Option<String>,
 }
 
 impl SnapshotRemovalInfo {
-    /// Cleanup steps that failed after the snapshot directory was already removed.
+    /// Cleanup steps that failed, while the snapshot is removed nonetheless.
     pub fn cleanup_errors(&self) -> Vec<String> {
         let mut errors: Vec<String> = self
             .failed_names
@@ -231,7 +234,31 @@ impl SnapshotRemovalInfo {
         if let LatestSymlinkFixup::Failed { name, error } = &self.latest_symlink {
             errors.push(format!("failed to adjust '{name}' symlink - {error}"));
         }
+        if let Some(err) = &self.leftover {
+            errors.push(err.clone());
+        }
         errors
+    }
+
+    /// What the removal changed already, for an error that stops it halfway.
+    fn changes_made(&self) -> Vec<String> {
+        let mut changes = Vec::new();
+        if !self.removed_names.is_empty() {
+            changes.push(format!(
+                "its names {} were removed",
+                self.removed_names.join(", ")
+            ));
+        }
+        match &self.latest_symlink {
+            LatestSymlinkFixup::Updated { name, target } => {
+                changes.push(format!("the '{name}' symlink was moved to {target}"));
+            }
+            LatestSymlinkFixup::Removed { name } => {
+                changes.push(format!("the '{name}' symlink was removed"));
+            }
+            LatestSymlinkFixup::Untouched | LatestSymlinkFixup::Failed { .. } => {}
+        }
+        changes
     }
 
     /// Report the outcome in the interactive text format, cleanup failures on stderr.
@@ -1866,26 +1893,45 @@ pub fn create_snapshot(
     Ok(())
 }
 
+/// Name of a snapshot directory while its files are deleted.
+///
+/// Hidden, and not matching the snapshot pattern, so that neither listings nor symlink
+/// attribution see a snapshot that is on its way out, and a deletion failing halfway leaves no
+/// partial snapshot behind under the snapshot's own name.
+fn removal_dir_name(snapshot: &Snapshot) -> String {
+    format!(".{snapshot}.removing")
+}
+
 /// Remove a snapshot by removing the corresponding snapshot directory. To actually free up space,
 /// a garbage collection needs to be run afterwards.
 ///
 /// The names and the latest symlink pointing at the snapshot are moved off it first, so that
-/// neither serves a tree that is being deleted. Failing to adjust one of them does not stop the
-/// removal, it is reported in the returned info. An error means the snapshot directory is still
-/// there, possibly partially removed.
+/// neither serves a tree that is being deleted. Then the snapshot is taken out of view in one
+/// step, by renaming it to a hidden name, and only that hidden tree is deleted. Failing to adjust
+/// a symlink or to delete all files does not undo the removal, it is reported in the returned
+/// info. An error means the snapshot is still in place.
 pub fn remove_snapshot(
     mirror: &LockedMirror,
     snapshot: &Snapshot,
 ) -> Result<SnapshotRemovalInfo, Error> {
     let pool: Pool = pool(mirror)?;
-    let path = pool.get_path(Path::new(&snapshot.to_string()))?;
+    let snapshot_dir = snapshot.to_string();
+    let path = pool.get_path(Path::new(&snapshot_dir))?;
 
-    // Exclusive, so that a diff, which reads snapshots under the shared lock, cannot read this
-    // one while it goes.
+    // Exclusive, so that a diff, which reads snapshots under the pool lock, cannot read this one
+    // while it goes, and a garbage collection does not remove the hidden tree underneath.
     let locked = pool.lock()?;
 
     if !path.is_dir() {
         bail!("snapshot '{snapshot}' does not exist");
+    }
+
+    // A leftover of an earlier removal of the same snapshot would make the rename below fail
+    // after the names are gone already. Under the exclusive lock it is garbage like any other.
+    let hidden = removal_dir_name(snapshot);
+    let hidden_path = pool.get_path(Path::new(&hidden))?;
+    if hidden_path.exists() {
+        locked.remove_dir(&hidden_path)?;
     }
 
     // Listed under the lock, so that a name assigned before the lock was taken is not missed.
@@ -1904,27 +1950,88 @@ pub fn remove_snapshot(
     removed_names.sort_unstable();
     failed_names.sort_unstable();
 
-    let latest_symlink = fixup_latest_symlink_for_removal(mirror, snapshot);
-
-    locked.remove_dir(&path).map_err(|err| {
-        format_err!(
-            "{err} - the snapshot directory may be left partially removed, retry to finish it"
-        )
-    })?;
-    drop(locked);
-    Ok(SnapshotRemovalInfo {
+    let mut info = SnapshotRemovalInfo {
         removed_names,
         failed_names,
-        latest_symlink,
-    })
+        latest_symlink: fixup_latest_symlink_for_removal(mirror, snapshot),
+        leftover: None,
+    };
+
+    // A rename is atomic and changes nothing if it fails, unlike a deletion, which can stop
+    // halfway and leave a partial tree behind.
+    if let Err(err) = locked.rename(Path::new(&snapshot_dir), Path::new(&hidden)) {
+        let changes = info.changes_made();
+        if changes.is_empty() {
+            return Err(err);
+        }
+        bail!(
+            "{err} - the snapshot is still in place, although {}",
+            changes.join(" and ")
+        );
+    }
+
+    // Only files nothing refers to any more are affected from here on.
+    if let Err(err) = locked.remove_dir(&hidden_path) {
+        info.leftover = Some(format!(
+            "some files of the removed snapshot are left in '{hidden}' for the next garbage \
+             collection - {err}"
+        ));
+    }
+    drop(locked);
+    Ok(info)
 }
 
 /// Run a garbage collection on the underlying pool.
 pub fn gc(config: &MirrorConfig) -> Result<(usize, u64), Error> {
     restore_link_dir(config)?;
     let pool: Pool = pool(config)?;
+    let locked = pool.lock()?;
 
-    pool.lock()?.gc()
+    // Snapshot removals that could not delete all files leave them behind under a hidden name.
+    // Under the exclusive lock no removal is in progress, so they can go now, for every mirror
+    // sharing the pool: their files stay in the pool for as long as these still link them.
+    for leftover in removal_leftovers(config)? {
+        eprintln!("Removing leftover {leftover:?} of an earlier snapshot removal");
+        if let Err(err) = std::fs::remove_dir_all(&leftover) {
+            eprintln!("Failed to remove {leftover:?} - {err}");
+        }
+    }
+
+    locked.gc()
+}
+
+/// Leftovers of snapshot removals in the link directories of all mirrors in the base
+/// directory of `config`, see [`removal_dir_name`].
+///
+/// Other directories there, which cannot be read, like a `lost+found` of a file system mounted
+/// as the base directory, are skipped rather than failing the collection.
+fn removal_leftovers(config: &MirrorConfig) -> Result<Vec<PathBuf>, Error> {
+    let mut leftovers = Vec::new();
+    for mirror in std::fs::read_dir(&config.base_dir)? {
+        let mirror = mirror?;
+        let name = mirror.file_name();
+        if name.to_string_lossy().starts_with('.') || !mirror.file_type()?.is_dir() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(mirror.path()) else {
+            continue;
+        };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let is_leftover = name
+                .strip_prefix('.')
+                .and_then(|name| name.strip_suffix(".removing"))
+                .is_some_and(|snapshot| snapshot.parse::<Snapshot>().is_ok());
+            if is_leftover && entry.file_type()?.is_dir() {
+                leftovers.push(entry.path());
+            }
+        }
+    }
+    Ok(leftovers)
 }
 
 /// Verify pool files according to the given mode.
