@@ -184,6 +184,31 @@ subtest "signature verification rejects wrong key" => sub {
         qr/No valid signature found/,
     );
     pom_ok("config mirror remove --id wrong-key-mirror --remove-data true");
+
+    # A keyring holding the signing key next to others, like the distribution keyrings, has to
+    # verify without listing the keys that did not sign, which reads like a failure.
+    # Concatenated rather than merged, which sorts by fingerprint: the unrelated key has to come
+    # first, so that one that cannot verify the signature is looked at before the right one.
+    my $ring = "$testdir/fixture/keys/test-keyring.pgp";
+    my $certs = '';
+    for my $cert ($wrong_key, $key) {
+        run_command(['sq', 'packet', 'dearmor', '--output', "$ring.part", $cert], quiet => 1);
+        $certs .= PVE::Tools::file_get_contents("$ring.part");
+        unlink("$ring.part") or die "unlink: $!\n";
+    }
+    PVE::Tools::file_set_contents($ring, $certs);
+    pom_ok("config mirror add"
+        . " --id keyring-mirror"
+        . " --repository '$repo'"
+        . " --key-path '$ring'"
+        . " --architectures amd64"
+        . " --base-dir '$base'"
+        . " --verify false"
+        . " --sync false");
+    $out = pom_ok("mirror snapshot create keyring-mirror --dry-run");
+    like($out, qr/^Success$/m, "a keyring with the signing key verifies");
+    unlike($out, qr/Missing key|errors:/, "without reporting the keys that did not sign");
+    pom_ok("config mirror remove --id keyring-mirror --remove-data true");
 };
 
 subtest "snapshot creation" => sub {

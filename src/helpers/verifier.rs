@@ -1,6 +1,6 @@
 use std::io;
 
-use anyhow::{Error, bail, format_err};
+use anyhow::{Error, bail};
 use sequoia_openpgp::cert::CertParser;
 use sequoia_openpgp::parse::stream::{
     DetachedVerifierBuilder, MessageLayer, MessageStructure, VerificationError, VerificationHelper,
@@ -14,13 +14,13 @@ use sequoia_openpgp::{Cert, KeyHandle};
 use crate::config::WeakCryptoConfig;
 
 struct Helper<'a> {
-    cert: &'a Cert,
+    certs: &'a [Cert],
 }
 
 impl VerificationHelper for Helper<'_> {
     fn get_certs(&mut self, _ids: &[KeyHandle]) -> sequoia_openpgp::Result<Vec<Cert>> {
-        // Return public keys for signature verification here.
-        Ok(vec![self.cert.clone()])
+        // All of them: the verifier picks the one matching each signature by itself.
+        Ok(self.certs.to_vec())
     }
 
     fn check(&mut self, structure: MessageStructure) -> sequoia_openpgp::Result<()> {
@@ -111,53 +111,53 @@ pub(crate) fn verify_signature(
         policy.accept_asymmetric_algo(sequoia_openpgp::policy::AsymmetricAlgorithm::RSA1024);
     }
 
-    let verifier = |cert| {
-        let helper = Helper { cert: &cert };
+    // Verified against all certificates of a keyring at once, rather than one after the other:
+    // every certificate that did not make a signature would otherwise report its missing keys,
+    // even when the next one verifies the message, and bury a success under a list of errors.
+    let certs = parse_certs(key)?;
+    let helper = Helper { certs: &certs };
 
-        if let Some(sig) = detached_sig {
-            let mut verifier =
-                DetachedVerifierBuilder::from_bytes(sig)?.with_policy(&policy, None, helper)?;
-            verifier.verify_bytes(msg)?;
-            Ok(msg.to_vec())
-        } else {
-            let mut verified = Vec::new();
-            let mut verifier =
-                VerifierBuilder::from_bytes(msg)?.with_policy(&policy, None, helper)?;
-            let bytes = io::copy(&mut verifier, &mut verified)?;
-            println!("{bytes} bytes verified");
-            if !verifier.message_processed() {
-                bail!("Failed to verify message!");
-            }
-            Ok(verified)
+    if let Some(sig) = detached_sig {
+        let mut verifier =
+            DetachedVerifierBuilder::from_bytes(sig)?.with_policy(&policy, None, helper)?;
+        verifier.verify_bytes(msg)?;
+        Ok(msg.to_vec())
+    } else {
+        let mut verified = Vec::new();
+        let mut verifier = VerifierBuilder::from_bytes(msg)?.with_policy(&policy, None, helper)?;
+        let bytes = io::copy(&mut verifier, &mut verified)?;
+        println!("{bytes} bytes verified");
+        if !verifier.message_processed() {
+            bail!("Failed to verify message!");
         }
-    };
+        Ok(verified)
+    }
+}
 
-    let mut packed_parser = PacketParser::from_bytes(key)?;
+/// The certificates in `key`, a single certificate or a keyring.
+fn parse_certs(key: &[u8]) -> Result<Vec<Cert>, Error> {
+    let mut packet_parser = PacketParser::from_bytes(key)?;
 
     // parse all packets to see whether this is a simple certificate or a keyring
-    while let PacketParserResult::Some(pp) = packed_parser {
-        packed_parser = pp.recurse()?.1;
+    while let PacketParserResult::Some(pp) = packet_parser {
+        packet_parser = pp.recurse()?.1;
     }
 
-    if let PacketParserResult::EOF(eof) = packed_parser {
-        // verify against a single certificate
+    if let PacketParserResult::EOF(eof) = packet_parser {
         if eof.is_cert().is_ok() {
-            let cert = Cert::from_bytes(key)?;
-            return verifier(cert);
-        // verify against a keyring
+            return Ok(vec![Cert::from_bytes(key)?]);
         } else if eof.is_keyring().is_ok() {
-            let packed_parser = PacketParser::from_bytes(key)?;
-
-            return CertParser::from(packed_parser)
-                // flatten here as we ignore packets that aren't a certificate
+            // packets that are not part of a certificate are ignored
+            let certs: Vec<Cert> = CertParser::from(PacketParser::from_bytes(key)?)
                 .flatten()
-                // keep trying to verify the message until the first certificate that succeeds
-                .find_map(|c| verifier(c).ok())
-                // if no certificate verified the message, abort
-                .ok_or_else(|| format_err!("No key in keyring could verify the message!"));
+                .collect();
+            if certs.is_empty() {
+                bail!("'key-path' contains a keyring without any certificate, aborting!");
+            }
+            return Ok(certs);
         }
     }
 
-    // neither a keyring nor a certificate was detect, so we abort here
+    // neither a keyring nor a certificate was detected, so we abort here
     bail!("'key-path' contains neither a keyring nor a certificate, aborting!");
 }
