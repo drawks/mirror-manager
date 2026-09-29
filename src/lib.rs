@@ -57,6 +57,14 @@ impl FetchResult {
     fn data_ref(&self) -> &[u8] {
         &self.data
     }
+
+    /// Only the transfer accounting, for a caller that has no use for the data.
+    fn without_data(self) -> Self {
+        Self {
+            data: Vec::new(),
+            fetched: self.fetched,
+        }
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq, PartialOrd, Ord)]

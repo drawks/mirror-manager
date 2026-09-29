@@ -1169,6 +1169,14 @@ pub(crate) fn verify_file_checksums(checksums: &CheckSums, path: &Path) -> Resul
         .verify(checksums)
 }
 
+/// Verify what `reader` yields against every secure digest in `checksums`, reading it in pieces.
+pub(crate) fn verify_reader_checksums(
+    checksums: &CheckSums,
+    reader: &mut impl Read,
+) -> Result<(), Error> {
+    Digests::copy(reader, &mut std::io::sink())?.verify(checksums)
+}
+
 /// SHA256 and SHA512 of some content, and its length.
 struct Digests {
     sha256: [u8; 32],

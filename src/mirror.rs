@@ -18,7 +18,9 @@ use proxmox_sys::fs::{create_path, file_get_contents};
 
 use crate::config::{MirrorConfig, SkipConfig, SubscriptionKey, WeakCryptoConfig};
 use crate::helpers::http;
-use crate::pool::{Pool, PoolLockGuard, VerifiedFile, verify_all_checksums};
+use crate::pool::{
+    Pool, PoolLockGuard, VerifiedFile, verify_all_checksums, verify_reader_checksums,
+};
 use crate::snapshot_name::{
     LatestSymlinkFixup, atomic_update_symlink, create_named_symlink, ensure_path_usable_as_symlink,
     fixup_latest_symlink_for_removal, list_snapshot_names, validate_symlink_name,
@@ -564,23 +566,22 @@ fn decompress(
     const MAX_PREALLOCATION: usize = 512 * 1024 * 1024;
     let mut buf = Vec::with_capacity(expected.unwrap_or(0).min(MAX_PREALLOCATION));
     let limit = expected.map_or(u64::MAX, |size| size as u64 + 1);
+    decoder(raw, compression)
+        .take(limit)
+        .read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+/// A reader decompressing `raw` according to `compression`, passing it through for `None`.
+fn decoder(raw: &[u8], compression: Option<CompressionType>) -> Box<dyn Read + '_> {
     match compression {
-        None => buf.extend_from_slice(raw),
-        Some(CompressionType::Gzip) => {
-            GzDecoder::new(raw).take(limit).read_to_end(&mut buf)?;
-        }
-        Some(CompressionType::Bzip2) => {
-            bzip2::read::BzDecoder::new(raw)
-                .take(limit)
-                .read_to_end(&mut buf)?;
-        }
+        None => Box::new(raw),
+        Some(CompressionType::Gzip) => Box::new(GzDecoder::new(raw)),
+        Some(CompressionType::Bzip2) => Box::new(bzip2::read::BzDecoder::new(raw)),
         Some(CompressionType::Lzma) | Some(CompressionType::Xz) => {
-            xz2::read::XzDecoder::new_multi_decoder(raw)
-                .take(limit)
-                .read_to_end(&mut buf)?;
+            Box::new(xz2::read::XzDecoder::new_multi_decoder(raw))
         }
     }
-    Ok(buf)
 }
 
 /// Helper to fetch an index file referenced by a `ReleaseFile`.
@@ -612,53 +613,56 @@ fn fetch_index_file(
         let locked = config.pool.lock_shared()?;
         // Only package indices decide what gets mirrored, and only their data is used. Any other
         // index, like the Contents ones of hundreds of megabytes, is linked as the pool has it
-        // once both forms pass the configured check, without reading it on every run.
-        if !reference.file_type.is_package_index()
-            && pool_has_usable(&locked, config, reference)
-            && pool_has_usable(&locked, config, uncompressed)
-        {
-            if !dry_run {
-                locked.link_file(&reference.checksums, &path)?;
-                locked.link_file(&uncompressed.checksums, &uncompressed_path)?;
+        // once both forms pass the configured check, without reading it on every run. Otherwise
+        // it is decompressed to a file below, from a stored compressed copy where it can be.
+        if !reference.file_type.is_package_index() {
+            if pool_has_usable(&locked, config, reference)
+                && pool_has_usable(&locked, config, uncompressed)
+            {
+                if !dry_run {
+                    locked.link_file(&reference.checksums, &path)?;
+                    locked.link_file(&uncompressed.checksums, &uncompressed_path)?;
+                }
+                return Ok(FetchResult {
+                    data: Vec::new(),
+                    fetched: 0,
+                });
             }
-            return Ok(FetchResult {
-                data: Vec::new(),
-                fetched: 0,
-            });
-        }
-
-        // A miss falls through to the fetch below instead of failing the run: it hands verified
-        // data to `add_file`, which repairs a damaged entry in place, the same recovery the
-        // package and plain file paths perform.
-        match cached_index_data(&locked, config, reference, uncompressed) {
-            Some(Ok(data)) => {
-                if dry_run {
+        } else {
+            // A miss falls through to the fetch below instead of failing the run: it hands
+            // verified data to `add_file`, which repairs a damaged entry in place, the same
+            // recovery the package and plain file paths perform.
+            match cached_index_data(&locked, config, reference, uncompressed) {
+                Some(Ok(data)) => {
+                    if dry_run {
+                        return Ok(FetchResult { data, fetched: 0 });
+                    }
+                    // Both forms are linked into the snapshot, so the stored uncompressed copy
+                    // gets the configured check too: a truncated one would quietly shrink the
+                    // snapshot to the packages it still lists. The data verified above repairs it
+                    // where it fails.
+                    if reference.path != uncompressed.path
+                        && !pool_has_usable(&locked, config, uncompressed)
+                    {
+                        locked.add_file(&data, &uncompressed.checksums, config.sync)?;
+                    }
+                    // Ensure they're linked at current path
+                    locked.link_file(&reference.checksums, &path)?;
+                    locked.link_file(&uncompressed.checksums, &uncompressed_path)?;
                     return Ok(FetchResult { data, fetched: 0 });
                 }
-                // Both forms are linked into the snapshot, so the stored uncompressed copy gets
-                // the configured check too: a truncated one would quietly shrink the snapshot to
-                // the packages it still lists. The data verified above repairs it where it fails.
-                if reference.path != uncompressed.path
-                    && !pool_has_usable(&locked, config, uncompressed)
-                {
-                    locked.add_file(&data, &uncompressed.checksums, config.sync)?;
+                // The cached copy passed the configured check, yet does not decompress to what
+                // the reference says, so the check could not see the damage: fetch it again
+                // rather than serve the same copy once more, which would fail the same way.
+                Some(Err(err)) => {
+                    eprintln!(
+                        "Warning: cached '{}' is unusable, fetching it again - {err}",
+                        reference.path
+                    );
+                    use_cache = false;
                 }
-                // Ensure they're linked at current path
-                locked.link_file(&reference.checksums, &path)?;
-                locked.link_file(&uncompressed.checksums, &uncompressed_path)?;
-                return Ok(FetchResult { data, fetched: 0 });
+                None => {}
             }
-            // The cached copy passed the configured check, yet does not decompress to what the
-            // reference says, so the check could not see the damage: fetch it again rather than
-            // serve the same copy once more, which would fail the same way.
-            Some(Err(err)) => {
-                eprintln!(
-                    "Warning: cached '{}' is unusable, fetching it again - {err}",
-                    reference.path
-                );
-                use_cache = false;
-            }
-            None => {}
         }
     }
 
@@ -678,15 +682,42 @@ fn fetch_index_file(
         vec![url]
     };
 
-    let res = urls
-        .iter()
-        .fold(None, |res, url| match res {
-            Some(Ok(res)) => Some(Ok(res)),
-            _ => Some(fetch_plain_file(
-                config, url, &path, reference, dry_run, use_cache,
-            )),
-        })
-        .ok_or_else(|| format_err!("Failed to retrieve {}", reference.path))??;
+    let fetch = |use_cache| {
+        urls.iter()
+            .fold(None, |res, url| match res {
+                Some(Ok(res)) => Some(Ok(res)),
+                _ => Some(fetch_plain_file(
+                    config, url, &path, reference, dry_run, use_cache,
+                )),
+            })
+            .ok_or_else(|| format_err!("Failed to retrieve {}", reference.path))?
+    };
+    let res = fetch(use_cache)?;
+
+    // Only package indices are read. Any other index is stored as it is, and nothing but its
+    // uncompressed form is derived from it, decompressed to a file, if the Release file lists
+    // one next to it: without that reference there is nothing to check a decompression against.
+    if !reference.file_type.is_package_index() {
+        let Some(uncompressed) =
+            uncompressed.filter(|uncompressed| uncompressed.path != reference.path)
+        else {
+            return Ok(res.without_data());
+        };
+        match store_decompressed(config, prefix, &res, reference, uncompressed, dry_run) {
+            Ok(()) => return Ok(res.without_data()),
+            // like a cached package index that does not decompress to its reference above
+            Err(err) if use_cache && res.fetched == 0 => {
+                eprintln!(
+                    "Warning: cached '{}' is unusable, fetching it again - {err}",
+                    reference.path
+                );
+                let res = fetch(false)?;
+                store_decompressed(config, prefix, &res, reference, uncompressed, dry_run)?;
+                return Ok(res.without_data());
+            }
+            Err(err) => return Err(err),
+        }
+    }
 
     let res = FetchResult {
         data: decompress(
@@ -725,6 +756,43 @@ fn fetch_index_file(
     }
 
     Ok(res)
+}
+
+/// Store the decompressed form of the index in `res`, which lists no packages.
+///
+/// Such an index only gets stored, and some are hundreds of MiB once decompressed, like the
+/// Contents ones: decompressed in pieces, to a file, rather than into memory. Checked against
+/// the uncompressed reference like the package indices, see `fetch_index_file`.
+fn store_decompressed(
+    config: &ParsedMirrorConfig,
+    prefix: &Path,
+    res: &FetchResult,
+    reference: &FileReference,
+    uncompressed: &FileReference,
+    dry_run: bool,
+) -> Result<(), Error> {
+    let mismatch = |err: Error| {
+        format_err!(
+            "decompressed '{}' does not match the repository's reference for '{}' - {err}",
+            reference.path,
+            uncompressed.path
+        )
+    };
+    let mut reader = decoder(res.data_ref(), reference.file_type.compression())
+        .take(uncompressed.size as u64 + 1);
+    let checksums = &uncompressed.checksums;
+    if dry_run {
+        // a dry run stores nothing, and has no lock that would keep the download directory to
+        // itself
+        return verify_reader_checksums(checksums, &mut reader).map_err(mismatch);
+    }
+    let file = VerifiedFile::write(&mut reader, checksums, &config.download_dir, config.sync)
+        .map_err(mismatch)?;
+    let locked = config.pool.lock_shared()?;
+    locked.add_verified_file(&file, checksums, config.sync)?;
+    let uncompressed_path = get_dist_path(&config.repository, prefix, &uncompressed.path);
+    locked.link_file(checksums, &uncompressed_path)?;
+    Ok(())
 }
 
 /// Helper to fetch a file referenced by a `ReleaseFile`, returning its content.

@@ -1059,6 +1059,9 @@ subtest "corrupt pool file is repaired in place" => sub {
         );
     };
     $regenerate->();
+    # A dry run checks the new index without storing its decompressed form, which leaves the
+    # real run below to decompress the compressed copy the dry run added to the pool.
+    pom_ok("mirror snapshot create test-mirror --dry-run");
     advance_time();
     pom_ok("mirror snapshot create test-mirror");
     $new = (pom_ok("mirror snapshot list test-mirror") =~ /^- (\S+)/mg)[-1];
@@ -1086,9 +1089,19 @@ subtest "corrupt pool file is repaired in place" => sub {
     is(PVE::Tools::file_get_contents($contents), $contents_good, "which repairs both forms");
     is(PVE::Tools::file_get_contents("$contents.gz"), $contents_gz_good, "in place");
 
+    # An index the Release file lists in compressed form only is stored as it is: nothing reads
+    # it, and there is no reference to check a decompression against.
+    unlink("$fixture_main/Contents-amd64") or die "unlink Contents: $!\n";
+    $regenerate->();
+    advance_time();
+    pom_ok("mirror snapshot create test-mirror");
+    $new = (pom_ok("mirror snapshot list test-mirror") =~ /^- (\S+)/mg)[-1];
+    ok(-f "$mirror_dir/$new/dists/testing/main/Contents-amd64.gz",
+        "an index listed in compressed form only is stored");
+    ok(!-e "$mirror_dir/$new/dists/testing/main/Contents-amd64", "without an uncompressed form");
+
     # later subtests expect the repository as it was
-    unlink("$fixture_main/Contents-amd64", "$fixture_main/Contents-amd64.gz") == 2
-        or die "unlink Contents: $!\n";
+    unlink("$fixture_main/Contents-amd64.gz") or die "unlink Contents: $!\n";
     $regenerate->();
 };
 
