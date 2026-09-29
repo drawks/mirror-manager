@@ -118,8 +118,7 @@ fn configured_mirrors(config: &SectionConfigData) -> Result<Vec<MirrorConfig>, E
                 minimum: 1,
                 maximum: 4,
                 description: "Maximum number of concurrent binary package downloads, kept \
-                    low to spare the source repository. Each package is held in memory until \
-                    it is stored, so up to this many are in memory at once.",
+                    low to spare the source repository.",
             },
         },
     },
@@ -174,8 +173,7 @@ async fn create_snapshot(
                 minimum: 1,
                 maximum: 4,
                 description: "Maximum number of concurrent binary package downloads, kept \
-                    low to spare the source repository. Each package is held in memory until \
-                    it is stored, so up to this many are in memory at once.",
+                    low to spare the source repository.",
             },
         },
     },

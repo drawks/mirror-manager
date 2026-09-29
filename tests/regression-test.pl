@@ -351,8 +351,15 @@ subtest "snapshot creation" => sub {
 subtest "second snapshot + re-use" => sub {
     advance_time();
 
+    # Packages are downloaded to files in a hidden directory before they go into the pool, see
+    # the first creation above. What a crashed run leaves there cannot be resumed and goes.
+    ok(!-e "$mirror_dir/.downloads", "the first creation left no download behind");
+    make_path("$mirror_dir/.downloads");
+    PVE::Tools::file_set_contents("$mirror_dir/.downloads/.tmp.1.1.verified", "partial");
+
     $out = pom_ok("mirror snapshot create test-mirror");
     like($out, qr/Rotating temp\. snapshot/, "second snapshot created");
+    ok(!-e "$mirror_dir/.downloads", "a partial download of a crashed run is removed");
 
     $out = pom_ok("mirror snapshot list test-mirror");
     like($out, qr/2 snapshots/, "two snapshots listed");

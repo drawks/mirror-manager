@@ -18,7 +18,7 @@ use proxmox_sys::fs::{create_path, file_get_contents};
 
 use crate::config::{MirrorConfig, SkipConfig, SubscriptionKey, WeakCryptoConfig};
 use crate::helpers::http;
-use crate::pool::{Pool, PoolLockGuard, verify_all_checksums};
+use crate::pool::{Pool, PoolLockGuard, VerifiedFile, verify_all_checksums};
 use crate::snapshot_name::{
     LatestSymlinkFixup, atomic_update_symlink, create_named_symlink, ensure_path_usable_as_symlink,
     fixup_latest_symlink_for_removal, list_snapshot_names, validate_symlink_name,
@@ -181,6 +181,13 @@ impl MirrorAccess {
     }
 }
 
+/// Directory next to the snapshots, in the link directory, where downloads are written before
+/// they go into the pool. Hidden, so that garbage collection, medium syncs and listings leave it
+/// alone, and on the file system of the pool, so that a download can become a pool entry as it
+/// is. Only a snapshot creation downloads to it, which the lifecycle lock keeps to one per
+/// mirror, so anything in there when a creation starts is left over from one that crashed.
+const DOWNLOAD_DIR: &str = ".downloads";
+
 pub(crate) fn pool(config: &MirrorConfig) -> Result<Pool, Error> {
     let pool_dir = PathBuf::from(&config.base_dir).join(".pool");
     Pool::open(&mirror_dir(config), &pool_dir)
@@ -296,6 +303,8 @@ struct ParsedMirrorConfig {
     pub skip: SkipConfig,
     pub weak_crypto: WeakCryptoConfig,
     pub max_downloads: usize,
+    /// Where downloads are written before they go into the pool, see [`DOWNLOAD_DIR`].
+    pub download_dir: PathBuf,
 }
 
 impl TryInto<ParsedMirrorConfig> for MirrorConfig {
@@ -303,6 +312,7 @@ impl TryInto<ParsedMirrorConfig> for MirrorConfig {
 
     fn try_into(self) -> Result<ParsedMirrorConfig, Self::Error> {
         let pool = pool(&self)?;
+        let download_dir = mirror_dir(&self).join(DOWNLOAD_DIR);
 
         let repository = convert_repo_line(self.repository.clone())?;
 
@@ -333,6 +343,7 @@ impl TryInto<ParsedMirrorConfig> for MirrorConfig {
             skip: self.skip,
             weak_crypto,
             max_downloads: 1,
+            download_dir,
         })
     }
 }
@@ -361,18 +372,19 @@ fn get_repo_url(repo: &APTRepository, path: &str) -> String {
 /// Helper to fetch file from URI and optionally verify the responses checksum.
 ///
 /// Only fetches and returns data, doesn't store anything anywhere.
-fn fetch_repo_file(
+/// Request `uri`, returning its body cut off after `max_size` bytes.
+fn repo_request(
     config: &ParsedMirrorConfig,
     uri: &str,
     max_size: usize,
-    checksums: Option<&CheckSums>,
-) -> Result<FetchResult, Error> {
+    size_known: bool,
+) -> Result<std::io::Take<Box<dyn Read>>, Error> {
     println!("-> GET '{}'..", uri);
 
     // Only a file a signed index references has a known size, and it always comes with checksums.
     // The Release files are fetched against a generous upper bound instead, which says nothing
     // about how long they take.
-    let size = checksums.map(|_| max_size);
+    let size = size_known.then_some(max_size);
     let client = http::repository_client(config.proxy_config.clone(), size, config.request_timeout);
 
     let headers = if let Some(auth) = config.auth.as_deref() {
@@ -386,7 +398,20 @@ fn fetch_repo_file(
     let response = client.get(uri, headers.as_ref())?;
 
     let reader: Box<dyn Read> = response.into_body();
-    let mut reader = reader.take(max_size as u64);
+    Ok(reader.take(max_size as u64))
+}
+
+/// Fetch a repository file into memory, for files whose content is needed, like indices.
+///
+/// Anything longer than `max_size` is cut off, which fails the verification against `checksums`
+/// where there are some.
+fn fetch_repo_file(
+    config: &ParsedMirrorConfig,
+    uri: &str,
+    max_size: usize,
+    checksums: Option<&CheckSums>,
+) -> Result<FetchResult, Error> {
+    let mut reader = repo_request(config, uri, max_size, checksums.is_some())?;
     let mut data = Vec::new();
     reader.read_to_end(&mut data)?;
 
@@ -400,6 +425,20 @@ fn fetch_repo_file(
         fetched: data.len(),
         data,
     })
+}
+
+/// Fetch a repository file of `size` bytes to a file in [`ParsedMirrorConfig::download_dir`],
+/// verified against `checksums` on the way, for files that only get stored, like packages. Unlike
+/// with [`fetch_repo_file`], the memory it takes does not grow with the file, some packages have
+/// gigabytes.
+fn fetch_repo_file_to_disk(
+    config: &ParsedMirrorConfig,
+    uri: &str,
+    size: usize,
+    checksums: &CheckSums,
+) -> Result<VerifiedFile, Error> {
+    let mut reader = repo_request(config, uri, size, true)?;
+    VerifiedFile::write(&mut reader, checksums, &config.download_dir, config.sync)
 }
 
 /// Helper to fetch InRelease or Release/Release.gpg files from repository.
@@ -1132,14 +1171,13 @@ fn fetch_binary_work_concurrent(
 
     // Phase 2: download concurrently, process results as they arrive.
     //
-    // A download is held in memory until the main thread has stored it, and packages can be
-    // hundreds of MiB. A worker therefore needs one of `n_threads` tokens to start a download,
-    // which the main thread hands back once it stored that package: at most `n_threads` packages
-    // are in memory at once, counting the one being stored, so a single download holds no more
-    // than fetching without any worker threads would.
+    // A finished download waits in the download directory until the main thread has stored it.
+    // A worker needs one of `n_threads` tokens to start a download, which the main thread hands
+    // back once it stored that package: at most `n_threads` downloads exist at once, counting the
+    // one being stored, so they cannot pile up while storing is slower than downloading.
     let cancel = AtomicBool::new(false);
     let work_index = AtomicUsize::new(0);
-    let (tx, rx) = mpsc::channel::<Result<(usize, FetchResult), Error>>();
+    let (tx, rx) = mpsc::channel::<Result<(usize, VerifiedFile), Error>>();
     let (token_tx, token_rx) = mpsc::sync_channel::<()>(n_threads);
     for _ in 0..n_threads {
         token_tx.send(())?;
@@ -1175,8 +1213,8 @@ fn fetch_binary_work_concurrent(
                     let work_idx = to_download[idx];
                     let item = &work[work_idx];
                     let result =
-                        fetch_repo_file(config, &item.url, item.size, Some(&item.checksums))
-                            .map(|r| (work_idx, r))
+                        fetch_repo_file_to_disk(config, &item.url, item.size, &item.checksums)
+                            .map(|file| (work_idx, file))
                             .map_err(|err| format_err!("failed to fetch '{}' - {err}", item.url));
                     if tx.send(result).is_err() {
                         break;
@@ -1189,14 +1227,17 @@ fn fetch_binary_work_concurrent(
         // Main thread: receive downloads, add to pool, link. Re-acquire the lock per item so
         // that GC/prune/destroy can run while workers are still downloading.
         for msg in rx {
-            let item_result = msg.and_then(|(work_idx, result)| {
+            let item_result = msg.and_then(|(work_idx, file)| {
                 let item = &work[work_idx];
                 {
                     let locked = config.pool.lock_shared()?;
-                    locked.add_file(result.data_ref(), &item.checksums, config.sync)?;
+                    locked.add_verified_file(&file, &item.checksums, config.sync)?;
                     locked.link_file(&item.checksums, &item.full_path)?;
                 }
-                fetch_progress.update(&result);
+                fetch_progress.update(&FetchResult {
+                    data: Vec::new(),
+                    fetched: file.len() as usize,
+                });
 
                 let total = work.len();
                 if fetch_progress
@@ -1368,11 +1409,11 @@ fn fetch_source_packages(
                                         fetched: 0,
                                     });
                                 }
-                                let result = fetch_repo_file(
+                                let file = fetch_repo_file_to_disk(
                                     config,
                                     &item.url,
                                     item.size,
-                                    Some(&item.checksums),
+                                    &item.checksums,
                                 )
                                 .map_err(|err| {
                                     format_err!(
@@ -1381,9 +1422,12 @@ fn fetch_source_packages(
                                     )
                                 })?;
                                 let locked = config.pool.lock_shared()?;
-                                locked.add_file(result.data_ref(), &item.checksums, config.sync)?;
+                                locked.add_verified_file(&file, &item.checksums, config.sync)?;
                                 locked.link_file(&item.checksums, &item.full_path)?;
-                                Ok(result)
+                                Ok(FetchResult {
+                                    data: Vec::new(),
+                                    fetched: file.len() as usize,
+                                })
                             });
                     match item_result {
                         Ok(result) => fetch_progress.update(&result),
@@ -1544,6 +1588,9 @@ pub fn create_snapshot(
     let mut config: ParsedMirrorConfig = config.clone().try_into()?;
     config.auth = auth;
     config.max_downloads = max_downloads;
+    if !dry_run {
+        prepare_download_dir(&config.download_dir)?;
+    }
 
     let prefix = format!("{snapshot}.tmp");
     let prefix = Path::new(&prefix);
@@ -1888,8 +1935,24 @@ pub fn create_snapshot(
             }
             println!("Updated '{name}' symlink -> {snapshot}");
         }
+
+        // empty by now, every download is either in the pool or removed again
+        let _ = std::fs::remove_dir(&config.download_dir);
     }
 
+    Ok(())
+}
+
+/// Start with an empty [`DOWNLOAD_DIR`]. Anything in it is a partial download of a crashed run,
+/// which cannot be resumed and is removed.
+fn prepare_download_dir(dir: &Path) -> Result<(), Error> {
+    match std::fs::remove_dir_all(dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => bail!("Failed to clear download directory {dir:?} - {err}"),
+    }
+    create_path(dir, None, None)
+        .map_err(|err| format_err!("Failed to create download directory {dir:?} - {err}"))?;
     Ok(())
 }
 

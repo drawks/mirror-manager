@@ -638,17 +638,52 @@ impl PoolLockGuard<'_> {
                 .map_err(|err| format_err!("refusing to repair pool entry - {err}"))?;
         }
 
+        self.add_content(csum_paths, Content::Bytes(data), sync)
+    }
+
+    /// Add a file to the pool under `checksums` like [`add_file`](Self::add_file), without
+    /// reading it into memory. The file was checked against every digest while it was written,
+    /// and becomes the pool entry itself if there is none yet.
+    pub(crate) fn add_verified_file(
+        &self,
+        file: &VerifiedFile,
+        checksums: &CheckSums,
+        sync: bool,
+    ) -> Result<(), Error> {
+        if file.checksums != *checksums {
+            bail!("{:?} was verified against other checksums", file.path);
+        }
+        let csum_paths = self.pool.get_checksum_paths(checksums)?;
+        self.add_content(csum_paths, Content::File(file), sync)
+    }
+
+    fn add_content(
+        &self,
+        csum_paths: Vec<PathBuf>,
+        content: Content<'_>,
+        sync: bool,
+    ) -> Result<(), Error> {
         let mut csum_paths = csum_paths.into_iter();
         let first = csum_paths
             .next()
             .ok_or_else(|| format_err!("Failed to determine first checksum path"))?;
 
-        if !self.repair_or_replace(&first, data, None, sync)? {
+        if !self.repair_or_replace(&first, content, None, sync)? {
             ensure_parent_dir_exists(&first)?;
-            publish_pool_file_exclusive(&first, data, sync)?;
+            match content {
+                Content::Bytes(data) => publish_pool_file_exclusive(&first, data, sync)?,
+                // Linked rather than copied: the file is on the same file system as the pool,
+                // and complete and synced already. Another writer that published first holds
+                // the same content, see `publish_pool_file_exclusive`.
+                Content::File(file) => match hard_link(&file.path, &first) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(err) => bail!("Failed to link {:?} at {first:?} - {err}", file.path),
+                },
+            }
         }
         for target in csum_paths {
-            if self.repair_or_replace(&target, data, Some(&first), sync)? {
+            if self.repair_or_replace(&target, content, Some(&first), sync)? {
                 continue;
             }
             ensure_parent_dir_exists(&target)?;
@@ -666,23 +701,23 @@ impl PoolLockGuard<'_> {
         Ok(())
     }
 
-    /// Bring an existing pool name at `target` in line with `data` like [`repair_pool_file`],
-    /// and replace it if it is misfiled. `source` is a pool name holding the data already,
-    /// which a replacement links rather than holding the data in an inode of its own.
+    /// Bring an existing pool name at `target` in line with `content` like [`repair_pool_file`],
+    /// and replace it if it is misfiled. `source` is a pool name holding the content already,
+    /// which a replacement links rather than holding the content in an inode of its own.
     ///
-    /// Returns whether `target` holds the data now. `Ok(false)` means the caller still has to
+    /// Returns whether `target` holds the content now. `Ok(false)` means the caller still has to
     /// publish it.
     fn repair_or_replace(
         &self,
         target: &Path,
-        data: &[u8],
+        content: Content<'_>,
         source: Option<&Path>,
         sync: bool,
     ) -> Result<bool, Error> {
-        match repair_pool_file(target, data, sync)? {
+        match repair_pool_file(target, content, sync)? {
             PoolEntry::Present => Ok(true),
             PoolEntry::Missing => Ok(false),
-            PoolEntry::Misfiled(_) => self.replace_misfiled(target, data, source, sync),
+            PoolEntry::Misfiled(_) => self.replace_misfiled(target, content, source, sync),
         }
     }
 
@@ -696,12 +731,12 @@ impl PoolLockGuard<'_> {
     fn replace_misfiled(
         &self,
         target: &Path,
-        data: &[u8],
+        content: Content<'_>,
         source: Option<&Path>,
         sync: bool,
     ) -> Result<bool, Error> {
         let _lock = self.pool.lock_replacement()?;
-        match repair_pool_file(target, data, sync)? {
+        match repair_pool_file(target, content, sync)? {
             PoolEntry::Present => Ok(true),
             PoolEntry::Missing => Ok(false),
             PoolEntry::Misfiled(owner) => {
@@ -709,7 +744,7 @@ impl PoolLockGuard<'_> {
                     "Pool file {target:?} holds the content of {owner:?}, replacing the wrong name \
                      instead of repairing the file"
                 );
-                replace_pool_name(target, data, source, sync)?;
+                replace_pool_name(target, content, source, sync)?;
                 Ok(true)
             }
         }
@@ -1207,6 +1242,121 @@ impl Digests {
     }
 }
 
+/// What gets stored in a pool entry: data in memory, or a file too large to hold there.
+#[derive(Clone, Copy)]
+enum Content<'a> {
+    Bytes(&'a [u8]),
+    File(&'a VerifiedFile),
+}
+
+impl Content<'_> {
+    fn len(&self) -> u64 {
+        match self {
+            Content::Bytes(data) => data.len() as u64,
+            Content::File(file) => file.len,
+        }
+    }
+}
+
+/// A file whose content was checked against every secure digest of `checksums` while it was
+/// written, for [`PoolLockGuard::add_verified_file`]. Removed again when dropped, the pool entry
+/// made from it stays.
+pub(crate) struct VerifiedFile {
+    path: PathBuf,
+    len: u64,
+    checksums: CheckSums,
+}
+
+impl VerifiedFile {
+    /// Write what `reader` yields to a new file in `dir`, which has to be on the file system of
+    /// the pool it is going to be added to, and verify it against `checksums` on the way.
+    ///
+    /// The name starts with `.tmp.`, which pool scans skip and garbage collection sweeps up in the
+    /// pool directory, should a crash leave one behind there.
+    pub(crate) fn write(
+        reader: &mut impl Read,
+        checksums: &CheckSums,
+        dir: &Path,
+        sync: bool,
+    ) -> Result<Self, Error> {
+        let path = dir.join(tmp_file_name("verified"));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&path)
+            .map_err(|err| format_err!("Failed to create {path:?} - {err}"))?;
+        let mut verified = Self {
+            path,
+            len: 0,
+            checksums: *checksums,
+        };
+        // Tells a failing source, like a download running into its timeout, which is reported as
+        // it is, from a failing write, which names the file.
+        let mut read_failed = false;
+        let mut source = ReadTracker {
+            inner: reader,
+            failed: &mut read_failed,
+        };
+        let digests = Digests::copy(&mut source, &mut file).map_err(|err| match read_failed {
+            true => format_err!("{err}"),
+            false => format_err!("Failed to write {:?} - {err}", verified.path),
+        })?;
+        digests.verify(checksums)?;
+        if sync {
+            file.sync_all()
+                .map_err(|err| format_err!("Failed to sync {:?} - {err}", verified.path))?;
+        }
+        verified.len = digests.len;
+        Ok(verified)
+    }
+
+    pub(crate) fn len(&self) -> u64 {
+        self.len
+    }
+}
+
+impl Drop for VerifiedFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// A reader noting whether it failed, for telling its errors from those of a writer.
+struct ReadTracker<'a, R> {
+    inner: R,
+    failed: &'a mut bool,
+}
+
+impl<R: Read> Read for ReadTracker<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let result = self.inner.read(buf);
+        *self.failed = result.is_err();
+        result
+    }
+}
+
+/// Whether the files at `a` and `b` hold the same bytes, compared in pieces.
+fn same_content(a: &Path, b: &Path) -> std::io::Result<bool> {
+    let (mut a, mut b) = (File::open(a)?, File::open(b)?);
+    let mut buf_a = vec![0u8; 1024 * 1024];
+    let mut buf_b = vec![0u8; 1024 * 1024];
+    loop {
+        let read = a.read(&mut buf_a)?;
+        if read == 0 {
+            return Ok(b.read(&mut buf_b[..1])? == 0);
+        }
+        match b.read_exact(&mut buf_b[..read]) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+            Err(err) => return Err(err),
+        }
+        if buf_a[..read] != buf_b[..read] {
+            return Ok(false);
+        }
+    }
+}
+
 /// A name for a temporary file, unique within this process and among processes.
 fn tmp_file_name(suffix: &str) -> String {
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1256,7 +1406,7 @@ enum PoolEntry {
     Misfiled(PathBuf),
 }
 
-/// Bring an existing pool file at `target` in line with `data`, keeping its inode.
+/// Bring an existing pool file at `target` in line with `content`, keeping its inode.
 ///
 /// Every hardlink under `link_dir` shares this inode, so writing through it repairs each
 /// snapshot that references the file. Unlinking and republishing instead would leave those
@@ -1266,10 +1416,10 @@ enum PoolEntry {
 /// The exception is an inode that holds another valid pool file, see [`filed_elsewhere`]. It is
 /// left alone and reported as misfiled then, only its wrong name may be replaced.
 ///
-/// The data is written before the file is truncated to its new length, so a reader racing the
+/// The content is written before the file is truncated to its new length, so a reader racing the
 /// repair sees either old or new bytes in the overlapping range but never a file that briefly
 /// went empty.
-fn repair_pool_file(target: &Path, data: &[u8], sync: bool) -> Result<PoolEntry, Error> {
+fn repair_pool_file(target: &Path, content: Content<'_>, sync: bool) -> Result<PoolEntry, Error> {
     let meta = match std::fs::metadata(target) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(PoolEntry::Missing),
@@ -1279,11 +1429,18 @@ fn repair_pool_file(target: &Path, data: &[u8], sync: bool) -> Result<PoolEntry,
     // Identical content, the common case of another writer having published it a moment ago, can
     // only come with the same size. An unreadable file is as damaged as one with the wrong content.
     let mut current = None;
-    if meta.len() == data.len() as u64 {
-        match std::fs::read(target) {
-            Ok(content) if content == data => return Ok(PoolEntry::Present),
-            Ok(content) => current = Some(content),
-            Err(_) => {}
+    if meta.len() == content.len() {
+        match content {
+            Content::Bytes(data) => match std::fs::read(target) {
+                Ok(existing) if existing == data => return Ok(PoolEntry::Present),
+                Ok(existing) => current = Some(existing),
+                Err(_) => {}
+            },
+            Content::File(file) => {
+                if same_content(target, &file.path).unwrap_or(false) {
+                    return Ok(PoolEntry::Present);
+                }
+            }
         }
     }
 
@@ -1297,9 +1454,14 @@ fn repair_pool_file(target: &Path, data: &[u8], sync: bool) -> Result<PoolEntry,
         .write(true)
         .open(target)
         .map_err(|err| format_err!("Failed to open pool file {target:?} for repair - {err}"))?;
-    file.write_all(data)
-        .map_err(|err| format_err!("Failed to repair pool file {target:?} - {err}"))?;
-    file.set_len(data.len() as u64)
+    let written = match content {
+        Content::Bytes(data) => file.write_all(data),
+        Content::File(source) => File::open(&source.path)
+            .and_then(|mut source| std::io::copy(&mut source, &mut file))
+            .map(|_| ()),
+    };
+    written.map_err(|err| format_err!("Failed to repair pool file {target:?} - {err}"))?;
+    file.set_len(content.len())
         .map_err(|err| format_err!("Failed to truncate pool file {target:?} - {err}"))?;
     if sync {
         file.sync_all()
@@ -1386,14 +1548,14 @@ fn publish_pool_file_exclusive(target: &Path, data: &[u8], sync: bool) -> Result
     result
 }
 
-/// Atomically replace the pool name `target` by a name for `data`, so that the name never goes
-/// missing: a link to `source` if given, or a new file with the data.
+/// Atomically replace the pool name `target` by a name for `content`, so that the name never goes
+/// missing: a link to `source` if given, a link to the file of `content`, or a new file with it.
 ///
 /// Unlike [`publish_pool_file_exclusive`] this replaces what `target` holds, which must only
 /// happen with the replacement lock held, after deciding that the name is misfiled.
 fn replace_pool_name(
     target: &Path,
-    data: &[u8],
+    content: Content<'_>,
     source: Option<&Path>,
     sync: bool,
 ) -> Result<(), Error> {
@@ -1407,9 +1569,10 @@ fn replace_pool_name(
     let tmp_path = parent.join(tmp_file_name(&target_name));
 
     let result = (|| -> Result<(), Error> {
-        match source {
-            Some(source) => hard_link(source, &tmp_path)?,
-            None => {
+        match (source, content) {
+            (Some(source), _) => hard_link(source, &tmp_path)?,
+            (None, Content::File(file)) => hard_link(&file.path, &tmp_path)?,
+            (None, Content::Bytes(data)) => {
                 let mut tmp = std::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
@@ -1815,7 +1978,7 @@ mod tests {
         locked.link_file(&csums, snapshot).unwrap();
         // the slower writer goes on with the decision it made before the replacement
         locked
-            .replace_misfiled(&misfiled, MISFILED_OTHER, None, false)
+            .replace_misfiled(&misfiled, Content::Bytes(MISFILED_OTHER), None, false)
             .unwrap();
         drop(locked);
 
@@ -1828,6 +1991,186 @@ mod tests {
         pool.lock().unwrap().gc().unwrap();
         assert_eq!(std::fs::read(&snapshot).unwrap(), MISFILED_OTHER);
         assert_eq!(std::fs::read(&linked).unwrap(), MISFILED_VALID);
+    }
+
+    fn verified(dir: &TestDir, data: &[u8], csums: &CheckSums) -> VerifiedFile {
+        VerifiedFile::write(&mut &data[..], csums, &dir.path, false).unwrap()
+    }
+
+    fn tmp_files_in(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".tmp.")
+            })
+            .collect()
+    }
+
+    /// Content that does not match its checksums never becomes a verified file, and leaves no
+    /// file behind either.
+    #[test]
+    fn test_verified_file_rejects_mismatching_content() {
+        let dir = TestDir::new();
+        let csums = sha256_only(b"the expected content");
+        let result = VerifiedFile::write(&mut &b"something else"[..], &csums, &dir.path, false);
+        assert!(result.is_err(), "the mismatch is an error");
+        assert!(
+            tmp_files_in(&dir.path).is_empty(),
+            "and the file is gone again"
+        );
+    }
+
+    /// A failing source, like a download running into its timeout, is reported as it is rather
+    /// than as a failure to write the file.
+    #[test]
+    fn test_verified_file_reports_read_errors_as_they_are() {
+        struct Failing;
+        impl Read for Failing {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("timed out reading response"))
+            }
+        }
+        let dir = TestDir::new();
+        let result = VerifiedFile::write(&mut Failing, &sha256_only(b"data"), &dir.path, false);
+        assert_eq!(
+            result.err().map(|err| err.to_string()).as_deref(),
+            Some("timed out reading response")
+        );
+        assert!(
+            tmp_files_in(&dir.path).is_empty(),
+            "and the file is gone again"
+        );
+    }
+
+    /// A verified file becomes the pool entry as it is, under every checksum name, and its own
+    /// name goes away once it is dropped.
+    #[test]
+    fn test_add_verified_file_publishes() {
+        let dir = TestDir::new();
+        let pool = dir.pool();
+        let data = b"a package that is never held in memory";
+        let csums = CheckSums {
+            sha256: Some(openssl::sha::sha256(data)),
+            sha512: Some(openssl::sha::sha512(data)),
+            ..Default::default()
+        };
+        let file = verified(&dir, data, &csums);
+        let file_inode = std::fs::metadata(&file.path).unwrap().ino();
+        pool.lock_shared()
+            .unwrap()
+            .add_verified_file(&file, &csums, false)
+            .unwrap();
+        drop(file);
+
+        assert!(
+            tmp_files_in(&dir.path).is_empty(),
+            "the file's own name is gone"
+        );
+        for path in pool.get_checksum_paths(&csums).unwrap() {
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                data,
+                "{path:?} holds the content"
+            );
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().ino(),
+                file_inode,
+                "linked, not copied"
+            );
+        }
+    }
+
+    /// Like `test_add_file_repairs_corrupt_entry_in_place`, with the correct content in a file.
+    #[test]
+    fn test_add_verified_file_repairs_corrupt_entry_in_place() {
+        let dir = TestDir::new();
+        let pool = dir.pool();
+        let data = b"the content this checksum stands for";
+        let csums = sha256_only(data);
+        pool.lock().unwrap().add_file(data, &csums, false).unwrap();
+        let old_snapshot = Path::new("2026-01-01T00:00:00Z/pool/foo.deb");
+        pool.lock()
+            .unwrap()
+            .link_file(&csums, old_snapshot)
+            .unwrap();
+        let linked = pool.get_path(old_snapshot).unwrap();
+
+        let pool_file = pool_file_of(&pool, &csums);
+        let inode_before = std::fs::metadata(&pool_file).unwrap().ino();
+        // same length, so that the comparison of the content decides, not the size
+        std::fs::write(&pool_file, b"THE content this checksum stands for").unwrap();
+
+        let file = verified(&dir, data, &csums);
+        pool.lock_shared()
+            .unwrap()
+            .add_verified_file(&file, &csums, false)
+            .unwrap();
+
+        assert_eq!(
+            std::fs::metadata(&pool_file).unwrap().ino(),
+            inode_before,
+            "the repair must not rotate the inode"
+        );
+        assert_eq!(
+            std::fs::read(&linked).unwrap(),
+            data,
+            "the snapshot that linked the file is repaired along with the pool entry"
+        );
+    }
+
+    /// Like `test_add_file_replaces_misfiled_name`, with the other file's content in a file.
+    #[test]
+    fn test_add_verified_file_replaces_misfiled_name() {
+        let dir = TestDir::new();
+        let pool = dir.pool();
+        let (linked, misfiled, other_csums) = misfile(&pool);
+
+        let file = verified(&dir, MISFILED_OTHER, &other_csums);
+        pool.lock_shared()
+            .unwrap()
+            .add_verified_file(&file, &other_csums, false)
+            .unwrap();
+
+        assert_eq!(std::fs::read(&linked).unwrap(), MISFILED_VALID);
+        assert_eq!(std::fs::read(&misfiled).unwrap(), MISFILED_OTHER);
+        assert_ne!(
+            std::fs::metadata(&misfiled).unwrap().ino(),
+            std::fs::metadata(&linked).unwrap().ino(),
+            "the misfiled name got an inode of its own"
+        );
+    }
+
+    /// A file verified against some checksums must not be stored under others.
+    #[test]
+    fn test_add_verified_file_refuses_other_checksums() {
+        let dir = TestDir::new();
+        let pool = dir.pool();
+        let file = verified(&dir, b"one file", &sha256_only(b"one file"));
+        let result = pool.lock_shared().unwrap().add_verified_file(
+            &file,
+            &sha256_only(b"another file"),
+            false,
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_same_content() {
+        let dir = TestDir::new();
+        let write = |name: &str, data: &[u8]| {
+            let path = dir.path.join(name);
+            std::fs::write(&path, data).unwrap();
+            path
+        };
+        let a = write("a", b"some content");
+        assert!(same_content(&a, &write("same", b"some content")).unwrap());
+        assert!(!same_content(&a, &write("other", b"some CONTENT")).unwrap());
+        assert!(!same_content(&a, &write("shorter", b"some")).unwrap());
+        assert!(!same_content(&a, &write("longer", b"some content and more")).unwrap());
     }
 
     /// Concurrent publishers of the same checksum under shared locks must all succeed - the

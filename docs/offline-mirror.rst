@@ -59,10 +59,8 @@ To create the first (and subsequent) snapshots, the following command can be use
 
 The ``--max-downloads`` option sets the number of concurrent binary package downloads. The default
 is 1, with a maximum of 4 to limit load on the source repository. Increasing it can speed up
-snapshot creation, especially the first run. Each package is held in memory until it is stored, so
-up to this many packages are in memory at once, which matters for repositories with packages of
-hundreds of MiB, like debug symbols. Source packages are always downloaded sequentially. For
-example, to allow four concurrent binary package downloads:
+snapshot creation, especially the first run. Source packages are always downloaded sequentially.
+For example, to allow four concurrent binary package downloads:
 
 .. code-block:: console
 
@@ -367,6 +365,10 @@ Space Management
 
 Removing snapshots, with ``mirror snapshot remove`` or by pruning without ``--gc``, does not free
 disk space by itself. Run ``mirror gc`` to delete the pool files that no snapshot uses anymore.
+
+Package downloads are staged in a hidden ``.downloads`` directory next to the snapshots before
+being added to the pool. Unlike files already stored in the pool, partial downloads cannot be
+reused. The next snapshot creation for the mirror removes partial downloads left by a crashed run.
 
 Snapshot removal first renames the directory to ``.<snapshot>.removing`` before deleting its files.
 This prevents a partially deleted snapshot from appearing in listings or being copied to a medium.
