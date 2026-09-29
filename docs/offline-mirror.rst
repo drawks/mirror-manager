@@ -366,6 +366,11 @@ Space Management
 Removing snapshots, with ``mirror snapshot remove`` or by pruning without ``--gc``, does not free
 disk space by itself. Run ``mirror gc`` to delete the pool files that no snapshot uses anymore.
 
+A failed or interrupted snapshot creation can leave a temporary directory named ``<snapshot>.tmp``.
+Its hard links protect files already added to the pool from garbage collection, allowing a retry
+to reuse them. The next successful snapshot creation for that mirror removes these temporary
+directories.
+
 Package downloads are staged in a hidden ``.downloads`` directory next to the snapshots before
 being added to the pool. Unlike files already stored in the pool, partial downloads cannot be
 reused. The next snapshot creation for the mirror removes partial downloads left by a crashed run.

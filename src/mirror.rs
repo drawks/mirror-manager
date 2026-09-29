@@ -2004,11 +2004,46 @@ pub fn create_snapshot(
             println!("Updated '{name}' symlink -> {snapshot}");
         }
 
+        // Trees of earlier runs of this mirror that failed or were killed are obsolete now that
+        // one succeeded: what this snapshot needed of theirs, it links itself. They are kept
+        // until then because they keep the files they fetched safe from a garbage collection
+        // meanwhile, which a retry reuses instead of downloading them again. The lifecycle lock
+        // keeps other creations of this mirror out, the shared pool lock garbage collection.
+        remove_stale_tmp_trees(&symlink_mirror_dir);
+
         // empty by now, every download is either in the pool or removed again
         let _ = std::fs::remove_dir(&config.download_dir);
     }
 
     Ok(())
+}
+
+/// Remove the `<snapshot>.tmp` trees in the mirror directory `dir`, left behind by snapshot
+/// creations that failed or were killed. Only reports what it cannot remove, the snapshot that
+/// made them obsolete is complete.
+fn remove_stale_tmp_trees(dir: &Path) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) => {
+            eprintln!("Failed to look for leftovers of interrupted runs in {dir:?} - {err}");
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let is_tmp_tree = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".tmp"))
+            .is_some_and(|snapshot| snapshot.parse::<Snapshot>().is_ok());
+        if !is_tmp_tree || !entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
+            continue;
+        }
+        let path = entry.path();
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => println!("Removed {name:?}, left behind by an interrupted snapshot creation"),
+            Err(err) => eprintln!("Failed to remove leftover {path:?} - {err}"),
+        }
+    }
 }
 
 /// Start with an empty [`DOWNLOAD_DIR`]. Anything in it is a partial download of a crashed run,

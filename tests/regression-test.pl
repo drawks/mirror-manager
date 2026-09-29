@@ -357,9 +357,19 @@ subtest "second snapshot + re-use" => sub {
     make_path("$mirror_dir/.downloads");
     PVE::Tools::file_set_contents("$mirror_dir/.downloads/.tmp.1.1.verified", "partial");
 
+    # The tree of a run that failed or was killed keeps the files it fetched safe from garbage
+    # collection until the next run succeeds, which makes it obsolete.
+    my $stale = "$mirror_dir/2020-01-01T00:00:00Z.tmp";
+    make_path("$stale/dists");
+    PVE::Tools::file_set_contents("$stale/dists/Release", "interrupted\n");
+    pom_ok("mirror snapshot create test-mirror --dry-run");
+    ok(-d $stale, "a dry run leaves the tree of an interrupted run alone");
+
     $out = pom_ok("mirror snapshot create test-mirror");
     like($out, qr/Rotating temp\. snapshot/, "second snapshot created");
     ok(!-e "$mirror_dir/.downloads", "a partial download of a crashed run is removed");
+    ok(!-e $stale, "and the tree of the interrupted run");
+    like($out, qr/Removed "2020-01-01T00:00:00Z\.tmp", left behind by an interrupted/, "saying so");
 
     $out = pom_ok("mirror snapshot list test-mirror");
     like($out, qr/2 snapshots/, "two snapshots listed");
