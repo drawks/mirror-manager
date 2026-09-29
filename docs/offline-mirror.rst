@@ -17,8 +17,8 @@ First, either run the ``setup`` wizard (``proxmox-offline-mirror setup``), or th
    auto-adding the Debian base repos.
 
 .. note:: To be able to access and mirror a product's enterprise repository,
-   ``proxmox-offline-mirror`` requires that both, an active product subscription key and a Proxmox
-   Offline Mirror subscription is configured (see :ref:`setup_offline_key`)
+   ``proxmox-offline-mirror`` requires both an active product subscription key and a Proxmox
+   Offline Mirror subscription (see :ref:`setup_offline_key`).
 
 
 For example, to manually add a mirror entry for the Debian Bookworm security repository, the
@@ -41,7 +41,7 @@ following command can be used:
    for all mirrors referencing Proxmox repositories is recommended.
 
 .. note:: The `all` architecture is meant for architecture independent packages, not for all
-   possible architectures. It is usually always sensible to add it in addition to the host-specific
+   possible architectures. It is almost always sensible to add it in addition to the host-specific
    architecture.
 
 Syncing a Mirror
@@ -69,7 +69,7 @@ traffic and disk space required to keep it synced):
 
 By default, only packages for the architectures `all` (see note above) and `amd64` are mirrored.
 
-Optionally, it's possible to setup filters for downloaded binary or source packages via the
+Optionally, it's possible to set up filters for downloaded binary or source packages via the
 `--skip-packages` and `--skip-sections` options. The package filters support globbing, for example
 `linux-image-*` will skip all packages with a name starting with `linux-image-`. The section
 filters match the full value, or the value prefixed with the package's component (for example,
@@ -88,9 +88,9 @@ filters should work:
 
 .. code-block::
 
- --skip-packages *-dbgsym \
- --skip-packages *-dbg \
- --skip-packages *-debug \
+ --skip-packages '*-dbgsym' \
+ --skip-packages '*-dbg' \
+ --skip-packages '*-debug' \
  --skip-sections debug
 
 Please refer to https://packages.debian.org/bookworm/ for a list of Debian archive sections and

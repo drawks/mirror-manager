@@ -1,7 +1,7 @@
 Installation
 ============
 
-Proxmox Offline Mirror is released as standard Debian package and is available in the Proxmox VE,
+Proxmox Offline Mirror is released as a standard Debian package and is available in the Proxmox VE,
 Proxmox Backup Server and Proxmox Mail Gateway package repositories.
 
 System Requirements
@@ -14,7 +14,7 @@ System Requirements
 * Sufficient storage space for the local mirrors.
   For a basic Debian and Proxmox VE we recommend at least 150 GiB
 
-* A file system supporting hard links for both, the local host and the external medium.  Note that
+* A file system supporting hard links for both the local host and the external medium.  Note that
   most Linux derived file systems support hard links, but Windows derived ones (for example, \*FAT)
   do *not* support hard links.
 
@@ -40,9 +40,10 @@ Debian Package Repositories
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 All Debian based systems use APT as a package management tool. The lists of repositories are
-defined in ``/etc/apt/sources.list`` and the ``.list`` files found in the ``/etc/apt/sources.d/``
-directory. Newer systems will also use ``.sources`` file in the new deb822 format found at the
-same location. Updates can be installed directly with the ``apt`` command line tool, or via the GUI.
+defined in ``/etc/apt/sources.list`` and the ``.list`` files found in the
+``/etc/apt/sources.list.d/`` directory. Newer systems will also use ``.sources`` files in the new
+deb822 format found at the same location. Updates can be installed directly with the ``apt`` command
+line tool, or via the GUI.
 
 APT ``sources.list`` files list one package repository per line, with the most preferred source
 listed first. Empty lines are ignored, and a ``#`` character anywhere on a line marks the remainder

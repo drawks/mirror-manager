@@ -47,7 +47,7 @@ server ID in the subscription panel of each host, or by using the CLI with the f
 
 - ``pvesubscription get`` for Proxmox VE
 
-- ``proxmox-backup-manager subscription get`` for Proxmox Backup server
+- ``proxmox-backup-manager subscription get`` for Proxmox Backup Server
 
 - ``pmgsubscription get`` for Proxmox Mail Gateway
 
@@ -55,8 +55,8 @@ Register & Refresh Keys
 -----------------------
 
 .. note:: To be able to access and mirror a product's enterprise repository,
-   ``proxmox-offline-mirror`` requires that both, an active product subscription key and a Proxmox
-   Offline Mirror subscription is configured.
+   ``proxmox-offline-mirror`` requires both an active product subscription key and a Proxmox
+   Offline Mirror subscription.
 
 Register the hosts with their subscription keys and server IDs using
 ``proxmox-offline-mirror setup`` or ``proxmox-offline-mirror key add``, for

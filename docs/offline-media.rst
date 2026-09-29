@@ -1,9 +1,8 @@
 Offline Media
 =============
 
-A medium is a file system location on which mirrored repositories and subscription information can
-be saved at to make it available to the offline Proxmox systems.  This can be an external portable
-disk (for example a USB pen drive) or a local network share.
+A medium stores mirrored repositories and subscription information for use by offline Proxmox
+systems. It can be an external storage device, such as a USB flash drive, or a local network share.
 
 Setting Up a Medium
 -------------------
@@ -47,7 +46,7 @@ After syncing a medium you can make it accessible on the (offline) target system
 * exposing it either directly (from the mirror host) or indirectly (from another host) via the local
   network (NFS, CIFS/SMB or HTTP)
 
-After that you can upgrade the host as normally, either using the console or the web interface, as
+After that you can upgrade the host as usual, either using the console or the web interface, as
 described in the respective project's documentation.
 
 Once an upgrade is done you should disable, or remove, the snippet to avoid apt errors from
@@ -69,19 +68,20 @@ and snapshots and can then generate a `sources.list.d` snippet. This snippet can
 Manual Setup
 ++++++++++++
 
-You can also just point `apt` directly at the synced snapshot folder(s) on the medium and then
-create an new repository entry in a ``/etc/apt/sources.list.d`` file, for example:
+To use a snapshot directly with APT, create a repository entry in a ``.list`` file under
+``/etc/apt/sources.list.d/``. For example:
 
 .. code-block:: sources.list
 
-  deb [check-valid-until=false] file:///mnt/mirror-path/<mirror-name>/<snapshot-timestamp> <codename> <suite>
+  deb [check-valid-until=false] file:///mnt/mirror-path/<mirror-name>/<snapshot-timestamp> <suite> <components>
 
-Where ``<codename>`` is normally the Debian one, for example ``bullseye`` or ``bookworm`` and ``suite`` is
-one or more of either the one of a Debian or Proxmox project, for example ``pve-enterprise``.
-`pbstest` or `main`.
+Replace ``<suite>`` with the suite from the mirror's repository line, such as ``bookworm`` or
+``bookworm-security``. Replace ``<components>`` with one or more of that repository's components,
+such as ``main``, ``pve-enterprise``, or ``pbstest``. Use the mirror name and snapshot timestamp for
+``<mirror-name>`` and ``<snapshot-timestamp>``.
 
-Now you should be able to upgrade like normally, and don't forget to disable the repository entry
-again until next time, once your done.
+You can then upgrade the system as usual. After upgrading, disable the repository entry until the
+medium is needed again.
 
 .. _example-local-http-server:
 
@@ -93,16 +93,15 @@ A minimal sample configuration for `nginx`:
 
   .. literalinclude:: examples/nginx-conf
 
-The corresponding ``/etc/apt/sources.list.d`` file should contain
+Create a ``.list`` file under ``/etc/apt/sources.list.d/`` with a repository entry pointing to the
+HTTP server:
 
 .. code-block:: sources.list
 
-  deb [ check-valid-until=false ] http://proxmox-offline-mirror.domain.example/<mirror-name>/<snapshot-timestamp> <codename> <suite>
+  deb [ check-valid-until=false ] http://proxmox-offline-mirror.domain.example/<mirror-name>/<snapshot-timestamp> <suite> <components>
 
-See `Manual Setup`_ above for examples abut what ``<codename>`` or ``<suite>`` can be.
-
-Now you should be able to upgrade like normally, and don't forget to disable the repository entry
-again until next time, once your done.
+Replace the placeholders as described in `Manual Setup`_ above. You can then upgrade the system as
+usual. After upgrading, disable the repository entry until the mirror is needed again.
 
 Activating a Subscription Key
 ------------------------------

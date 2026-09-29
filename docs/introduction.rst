@@ -45,7 +45,7 @@ There are three basic entity types available for configuration:
 *media*
   A medium consisting of local mirrors and a path where the mirrors are synced to
 
-  - configured with ``proxmox-offline-mirror config medium ...``
+  - configured with ``proxmox-offline-mirror config media ...``
 
   - used with ``proxmox-offline-mirror medium ...``
 
@@ -61,7 +61,7 @@ Behind the scenes, one or more `pools` consisting of
 
 are used to store the repository contents ("snapshots") of repository mirrors in a space-efficient way.
 
-When adding a file, the following steps are done: first the ckecksum file(s) are added, then they
+When adding a file, the following steps are done: first the checksum file(s) are added, then they
 are linked under one or more paths. A garbage collect operation will iterate over all files in the
 link directory and remove those, which are not (or no longer) a hardlink to any checksum files. It
 will also remove any checksum files which have no hardlinks outside of the pool's checksum file
@@ -71,7 +71,7 @@ A pool directory can be shared by multiple mirrors in order to deduplicate store
 mirror boundary. For example, it is recommended to have a single pool directory (mirror base directory)
 for all mirrors of Proxmox repositories.
 
-The default config path is ``/etc/proxmox-offline-mirror.cfg``, but it can be overriden on a per
+The default config path is ``/etc/proxmox-offline-mirror.cfg``, but it can be overridden on a per
 command basis (for example, to allow operation as a non-root user). Use the ``--config`` CLI option or
 the ``PROXMOX_OFFLINE_MIRROR_CONFIG`` environment variable.
 
