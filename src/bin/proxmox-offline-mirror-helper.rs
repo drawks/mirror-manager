@@ -18,7 +18,7 @@ use proxmox_router::cli::{
     CliCommand, CliCommandMap, CliEnvironment, OUTPUT_FORMAT, format_and_print_result,
     get_output_format, run_cli_command,
 };
-use proxmox_schema::{api, param_bail};
+use proxmox_schema::{ApiType, Schema, StringSchema, api, param_bail};
 
 use proxmox_offline_mirror::helpers::http;
 use proxmox_offline_mirror::helpers::tty::{
@@ -305,6 +305,18 @@ async fn setup(_param: Value) -> Result<(), Error> {
     Ok(())
 }
 
+// A field of type `ProductType` gets that type's schema, whose description only names the type,
+// and the api macro takes no other description for it.
+const PRODUCT_SCHEMA: Schema = StringSchema::new(
+    "Only activate the subscription key of this product, instead of those of all products.",
+)
+.format(
+    ProductType::API_SCHEMA
+        .unwrap_string_schema()
+        .unwrap_format(),
+)
+.schema();
+
 #[api(
     input: {
         properties: {
@@ -313,7 +325,7 @@ async fn setup(_param: Value) -> Result<(), Error> {
                 description: "Path to medium mountpoint or URL for key activation",
             },
             product: {
-                type: ProductType,
+                schema: PRODUCT_SCHEMA,
                 optional: true,
             },
         },

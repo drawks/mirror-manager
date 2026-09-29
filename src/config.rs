@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 use anyhow::{Error, bail};
 use serde::{Deserialize, Serialize};
 
-use proxmox_schema::{ApiStringFormat, ApiType, Updater, api};
+use proxmox_schema::{ApiStringFormat, ApiType, Schema, StringSchema, Updater, api};
 use proxmox_section_config::{SectionConfig, SectionConfigData, SectionConfigPlugin};
 use proxmox_subscription::ProductType;
 use proxmox_subscription::SubscriptionInfo;
@@ -14,6 +14,19 @@ use proxmox_sys::fs::{CreateOptions, replace_file};
 use crate::types::{
     MEDIA_ID_SCHEMA, MIRROR_ID_SCHEMA, PROXMOX_SERVER_ID_SCHEMA, PROXMOX_SUBSCRIPTION_KEY_SCHEMA,
 };
+
+// A field of type `ProductType` gets that type's schema, whose description only names the type,
+// and the api macro takes no other description for it.
+const USE_SUBSCRIPTION_SCHEMA: Schema = StringSchema::new(
+    "Access the repository with the active subscription key of this product (required for \
+     Proxmox enterprise repositories).",
+)
+.format(
+    ProductType::API_SCHEMA
+        .unwrap_string_schema()
+        .unwrap_format(),
+)
+.schema();
 
 /// Skip Configuration
 #[api(
@@ -105,6 +118,10 @@ pub struct WeakCryptoConfig {
         },
         sync: {
             type: bool,
+        },
+        "use-subscription": {
+            schema: USE_SUBSCRIPTION_SCHEMA,
+            optional: true,
         },
         "ignore-errors": {
             type: bool,

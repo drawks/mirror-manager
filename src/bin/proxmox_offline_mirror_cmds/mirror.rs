@@ -67,7 +67,7 @@ fn pool_dedup_key(base_dir: &str) -> PathBuf {
                 type: bool,
                 optional: true,
                 default: false,
-                description: "Only fetch indices and print summary of missing package files, don't store anything.",
+                description: "Only fetch the indices and print a summary of the missing package files, without downloading them or creating a snapshot.",
             }
         },
     },
@@ -108,7 +108,7 @@ async fn create_snapshot(
                 type: bool,
                 optional: true,
                 default: false,
-                description: "Only fetch indices and print summary of missing package files, don't store anything.",
+                description: "Only fetch the indices and print a summary of the missing package files, without downloading them or creating a snapshot.",
             }
         },
     },
