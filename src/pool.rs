@@ -515,11 +515,19 @@ impl PoolLockGuard<'_> {
                         VerifyMode::None => target.contains(csum),
                     };
                     if !present {
-                        let contents = self.get_contents(csum, verify.needs_full_verify())?;
-                        target.add_file(&contents, csum, sync)?;
+                        // Checked against every digest unless verification is turned off for the
+                        // medium: hashing costs little next to writing to it, and a damaged file
+                        // must not end up there.
+                        let source = self
+                            .get_checksum_paths(csum)?
+                            .into_iter()
+                            .find(|path| path.exists())
+                            .ok_or_else(|| format_err!("pool file for {path:?} is missing"))?;
+                        let checked = !matches!(verify, VerifyMode::None);
+                        let len = target.copy_file_from(&source, csum, checked, sync)?;
 
                         added_count += 1;
-                        added_size += contents.len();
+                        added_size += len as usize;
                     }
 
                     let path = path.strip_prefix(&self.pool.link_dir)?;
@@ -655,6 +663,34 @@ impl PoolLockGuard<'_> {
         }
         let csum_paths = self.pool.get_checksum_paths(checksums)?;
         self.add_content(csum_paths, Content::File(file), sync)
+    }
+
+    /// Copy `source`, an entry of another pool, into this one under `checksums`. The copy goes in
+    /// pieces through a file in the pool directory, which the exclusive lock keeps garbage
+    /// collection away from, rather than through memory. Unless `checked`, its content is trusted
+    /// to match `checksums`, but only for a new entry: like in [`add_file`](Self::add_file), an
+    /// existing one is only rewritten with content checked against every digest.
+    ///
+    /// Returns the size of the copied file.
+    pub(crate) fn copy_file_from(
+        &self,
+        source: &Path,
+        checksums: &CheckSums,
+        checked: bool,
+        sync: bool,
+    ) -> Result<u64, Error> {
+        let csum_paths = self.pool.get_checksum_paths(checksums)?;
+        let mut reader =
+            File::open(source).map_err(|err| format_err!("Failed to open {source:?} - {err}"))?;
+        let dir = &self.pool.pool_dir;
+        let file = if checked || csum_paths.iter().any(|path| path.exists()) {
+            VerifiedFile::write(&mut reader, checksums, dir, sync)
+        } else {
+            VerifiedFile::write_unchecked(&mut reader, checksums, dir, sync)
+        }
+        .map_err(|err| format_err!("Failed to copy {source:?} - {err}"))?;
+        self.add_content(csum_paths, Content::File(&file), sync)?;
+        Ok(file.len())
     }
 
     fn add_content(
@@ -1267,8 +1303,9 @@ impl Content<'_> {
 }
 
 /// A file whose content was checked against every secure digest of `checksums` while it was
-/// written, for [`PoolLockGuard::add_verified_file`]. Removed again when dropped, the pool entry
-/// made from it stays.
+/// written, for [`PoolLockGuard::add_verified_file`], or trusted to match them for a copy between
+/// pools with verification turned off, see [`write_unchecked`](Self::write_unchecked). Removed
+/// again when dropped, the pool entry made from it stays.
 pub(crate) struct VerifiedFile {
     path: PathBuf,
     len: u64,
@@ -1286,6 +1323,28 @@ impl VerifiedFile {
         checksums: &CheckSums,
         dir: &Path,
         sync: bool,
+    ) -> Result<Self, Error> {
+        Self::write_do(reader, checksums, dir, sync, true)
+    }
+
+    /// Like [`write`](Self::write), but without computing any digest: the content is trusted to
+    /// match `checksums`. Only for [`PoolLockGuard::copy_file_from`], which never lets such a
+    /// file rewrite an existing pool entry.
+    fn write_unchecked(
+        reader: &mut impl Read,
+        checksums: &CheckSums,
+        dir: &Path,
+        sync: bool,
+    ) -> Result<Self, Error> {
+        Self::write_do(reader, checksums, dir, sync, false)
+    }
+
+    fn write_do(
+        reader: &mut impl Read,
+        checksums: &CheckSums,
+        dir: &Path,
+        sync: bool,
+        checked: bool,
     ) -> Result<Self, Error> {
         let path = dir.join(tmp_file_name("verified"));
         let mut file = std::fs::OpenOptions::new()
@@ -1306,16 +1365,27 @@ impl VerifiedFile {
             inner: reader,
             failed: &mut read_failed,
         };
-        let digests = Digests::copy(&mut source, &mut file).map_err(|err| match read_failed {
+        let copied = match checked {
+            true => {
+                Digests::copy(&mut source, &mut file).map(|digests| (digests.len, Some(digests)))
+            }
+            false => {
+                let mut source = std::io::BufReader::with_capacity(1024 * 1024, &mut source);
+                std::io::copy(&mut source, &mut file).map(|len| (len, None))
+            }
+        };
+        let (len, digests) = copied.map_err(|err| match read_failed {
             true => format_err!("{err}"),
             false => format_err!("Failed to write {:?} - {err}", verified.path),
         })?;
-        digests.verify(checksums)?;
+        if let Some(digests) = digests {
+            digests.verify(checksums)?;
+        }
         if sync {
             file.sync_all()
                 .map_err(|err| format_err!("Failed to sync {:?} - {err}", verified.path))?;
         }
-        verified.len = digests.len;
+        verified.len = len;
         Ok(verified)
     }
 
@@ -2164,6 +2234,77 @@ mod tests {
             false,
         );
         assert!(result.is_err());
+    }
+
+    /// Without checking, a copy between pools is trusted to match its checksums, even if it
+    /// does not.
+    #[test]
+    fn test_copy_file_from_trusts_unchecked_copy() {
+        let dir = TestDir::new();
+        let pool = dir.pool();
+        let csums = sha256_only(b"the content the checksum stands for");
+        let source = dir.path.join("source");
+        std::fs::write(&source, b"damaged content").unwrap();
+
+        let locked = pool.lock().unwrap();
+        assert!(
+            locked.copy_file_from(&source, &csums, true, false).is_err(),
+            "a checked copy refuses the damaged content"
+        );
+        assert_eq!(
+            locked
+                .copy_file_from(&source, &csums, false, false)
+                .unwrap(),
+            15
+        );
+        drop(locked);
+
+        assert_eq!(
+            std::fs::read(pool_file_of(&pool, &csums)).unwrap(),
+            b"damaged content"
+        );
+        assert!(
+            tmp_files_in(&dir.path).is_empty(),
+            "no temporary file is left behind"
+        );
+    }
+
+    /// Even without checking, an existing entry, which snapshots may link, is only rewritten with
+    /// checked content.
+    #[test]
+    fn test_copy_file_from_checks_before_rewriting_an_entry() {
+        let dir = TestDir::new();
+        let pool = dir.pool();
+        let data = b"the content this checksum stands for";
+        let csums = sha256_only(data);
+        pool.lock().unwrap().add_file(data, &csums, false).unwrap();
+        let pool_file = pool_file_of(&pool, &csums);
+        // same length, so that the comparison of the content decides, not the size
+        let damaged = b"THE content this checksum stands for";
+        std::fs::write(&pool_file, damaged).unwrap();
+
+        let source = dir.path.join("source");
+        std::fs::write(&source, b"the content this checksum stands FOR").unwrap();
+        let result = pool
+            .lock()
+            .unwrap()
+            .copy_file_from(&source, &csums, false, false);
+        assert!(
+            result.is_err(),
+            "damaged content must not rewrite the entry"
+        );
+        assert_eq!(std::fs::read(&pool_file).unwrap(), damaged);
+
+        std::fs::write(&source, data).unwrap();
+        pool.lock()
+            .unwrap()
+            .copy_file_from(&source, &csums, false, false)
+            .unwrap();
+        assert_eq!(
+            std::fs::read(&pool_file).unwrap(),
+            data,
+            "checked content repairs it in place"
+        );
     }
 
     #[test]

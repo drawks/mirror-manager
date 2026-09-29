@@ -1968,6 +1968,39 @@ subtest "medium sync, status, diff and gc" => sub {
     pom_ok("medium sync test-medium");
     ok(-s $victim, "re-sync restored the missing file");
 
+    # A damaged mirror file is caught while it is copied, unless the medium has verification
+    # turned off, which copies it unchecked. Damaged in place and restored afterwards, as the
+    # snapshots link the same inode.
+    my $vdir = "$testdir/verify-medium";
+    mkdir($vdir) or die "mkdir $vdir: $!\n";
+    pom_ok("config media add"
+        . " --id verify-medium"
+        . " --mirrors test-mirror"
+        . " --mountpoint '$vdir'"
+        . " --sync false"
+        . " --verify-mode size");
+    my ($release) = sort glob("$base/test-mirror/*/dists/testing/Release");
+    open(my $fh, '+<', $release) or die "open $release: $!\n";
+    sysread($fh, my $byte, 1) or die "read: $!\n";
+    sysseek($fh, 0, 0);
+    syswrite($fh, chr(ord($byte) ^ 0xff)) or die "write: $!\n";
+    pom_fails(
+        "medium sync verify-medium",
+        "a sync in size mode refuses a damaged mirror file",
+        qr/SHA(256|512) mismatch/,
+    );
+    pom_ok("config media update --id verify-medium --verify-mode none");
+    pom_ok("medium sync verify-medium");
+    my $copy = $release =~ s{^\Q$base\E}{$vdir}r;
+    open(my $copy_fh, '<', $copy) or die "open $copy: $!\n";
+    sysread($copy_fh, my $copied, 1) or die "read: $!\n";
+    close($copy_fh);
+    is($copied, chr(ord($byte) ^ 0xff), "without verification it is copied unchecked");
+    sysseek($fh, 0, 0);
+    syswrite($fh, $byte) or die "write: $!\n";
+    close($fh);
+    pom_ok("config media remove --id verify-medium --remove-data true");
+
     pom_ok("medium gc test-medium");
 
     pom_ok("config media remove --id test-medium --remove-data true");
