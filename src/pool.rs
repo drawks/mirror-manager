@@ -1,7 +1,7 @@
 use std::cmp::max;
 use std::collections::{HashMap, hash_map::Entry};
 use std::fs::{File, Metadata, hard_link};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::ops::Deref;
 use std::os::linux::fs::MetadataExt;
 use std::os::unix::fs::OpenOptionsExt;
@@ -268,10 +268,10 @@ impl Pool {
             };
 
             if mode.needs_full_verify() {
-                match std::fs::read(path) {
-                    Ok(data) => {
-                        total_bytes += data.len() as u64;
-                        if let Err(err) = verify_all_checksums(checksums, &data) {
+                match Digests::of_file(path) {
+                    Ok(digests) => {
+                        total_bytes += digests.len;
+                        if let Err(err) = digests.verify(checksums) {
                             eprintln!("FAILED: {path:?} - {err}");
                             errors += 1;
                         } else {
@@ -336,10 +336,7 @@ impl PoolLockGuard<'_> {
                 // disagreement does not by itself mean the stored data is bad. Confirm against
                 // the checksum before reporting a miss: a re-fetch capped at the index's wrong
                 // size would fail, so a correct entry must not be thrown away over it.
-                let content_ok = match file_get_contents(path) {
-                    Ok(data) => verify_all_checksums(checksums, &data).is_ok(),
-                    Err(_) => false,
-                };
+                let content_ok = verify_file_checksums(checksums, path).is_ok();
                 if content_ok {
                     eprintln!(
                         "Warning: pool file {path:?} has size {} instead of {expected_size} \
@@ -369,8 +366,8 @@ impl PoolLockGuard<'_> {
             if !path.exists() {
                 continue;
             }
-            let data = file_get_contents(path)?;
-            if let Err(err) = verify_all_checksums(checksums, &data) {
+            // an unreadable file is as unusable as one with the wrong content
+            if let Err(err) = verify_file_checksums(checksums, path) {
                 eprintln!(
                     "Warning: pool file {path:?} failed verification, fetching it again - {err}"
                 );
@@ -1126,30 +1123,88 @@ fn not_removal_leftover(entry: &walkdir::DirEntry) -> bool {
 /// but not to store it: the pool files the data under each digest it is given, so all of them
 /// have to match before the data may be written under their names.
 pub(crate) fn verify_all_checksums(checksums: &CheckSums, data: &[u8]) -> Result<(), Error> {
-    if !checksums.is_secure() {
-        bail!("no SHA256 or SHA512 checksum to verify against");
+    Digests::of_slice(data).verify(checksums)
+}
+
+/// Verify the file at `path` against every secure digest in `checksums`, see
+/// [`verify_all_checksums`], reading it in pieces rather than into memory as a whole.
+pub(crate) fn verify_file_checksums(checksums: &CheckSums, path: &Path) -> Result<(), Error> {
+    Digests::of_file(path)
+        .map_err(|err| format_err!("Failed to read {path:?} - {err}"))?
+        .verify(checksums)
+}
+
+/// SHA256 and SHA512 of some content, and its length.
+struct Digests {
+    sha256: [u8; 32],
+    sha512: [u8; 64],
+    len: u64,
+}
+
+impl Digests {
+    fn of_slice(data: &[u8]) -> Self {
+        Self {
+            sha256: openssl::sha::sha256(data),
+            sha512: openssl::sha::sha512(data),
+            len: data.len() as u64,
+        }
     }
-    if let Some(expected) = checksums.sha512 {
-        let digest = openssl::sha::sha512(data);
-        if digest != expected {
+
+    fn of_file(path: &Path) -> std::io::Result<Self> {
+        Self::copy(&mut File::open(path)?, &mut std::io::sink())
+    }
+
+    /// The digests of what `reader` yields, which is copied to `writer` on the way in pieces, so
+    /// that content of any size takes the same small amount of memory.
+    fn copy(reader: &mut impl Read, writer: &mut impl Write) -> std::io::Result<Self> {
+        let mut sha256 = openssl::sha::Sha256::new();
+        let mut sha512 = openssl::sha::Sha512::new();
+        let mut len = 0u64;
+        let mut buf = vec![0u8; 1024 * 1024];
+        loop {
+            let read = match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(read) => read,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            };
+            sha256.update(&buf[..read]);
+            sha512.update(&buf[..read]);
+            writer.write_all(&buf[..read])?;
+            len += read as u64;
+        }
+        Ok(Self {
+            sha256: sha256.finish(),
+            sha512: sha512.finish(),
+            len,
+        })
+    }
+
+    /// Check these against every secure digest in `checksums`, not only the strongest one.
+    fn verify(&self, checksums: &CheckSums) -> Result<(), Error> {
+        if !checksums.is_secure() {
+            bail!("no SHA256 or SHA512 checksum to verify against");
+        }
+        if let Some(expected) = checksums.sha512
+            && self.sha512 != expected
+        {
             bail!(
                 "SHA512 mismatch: {} != {}",
-                hex::encode(digest),
+                hex::encode(self.sha512),
                 hex::encode(expected)
             );
         }
-    }
-    if let Some(expected) = checksums.sha256 {
-        let digest = openssl::sha::sha256(data);
-        if digest != expected {
+        if let Some(expected) = checksums.sha256
+            && self.sha256 != expected
+        {
             bail!(
                 "SHA256 mismatch: {} != {}",
-                hex::encode(digest),
+                hex::encode(self.sha256),
                 hex::encode(expected)
             );
         }
+        Ok(())
     }
-    Ok(())
 }
 
 /// A name for a temporary file, unique within this process and among processes.
@@ -1270,27 +1325,13 @@ fn filed_elsewhere(
     let Some(pool_dir) = target.parent().and_then(Path::parent) else {
         return Ok(None);
     };
-    let (sha256, sha512) = match current {
-        Some(content) => (openssl::sha::sha256(content), openssl::sha::sha512(content)),
-        None => {
-            let mut file = File::open(target)?;
-            let mut sha256 = openssl::sha::Sha256::new();
-            let mut sha512 = openssl::sha::Sha512::new();
-            let mut buf = vec![0u8; 1024 * 1024];
-            loop {
-                let len = std::io::Read::read(&mut file, &mut buf)?;
-                if len == 0 {
-                    break;
-                }
-                sha256.update(&buf[..len]);
-                sha512.update(&buf[..len]);
-            }
-            (sha256.finish(), sha512.finish())
-        }
+    let digests = match current {
+        Some(content) => Digests::of_slice(content),
+        None => Digests::of_file(target)?,
     };
     let candidates = [
-        pool_dir.join("sha512").join(hex::encode(sha512)),
-        pool_dir.join("sha256").join(hex::encode(sha256)),
+        pool_dir.join("sha512").join(hex::encode(digests.sha512)),
+        pool_dir.join("sha256").join(hex::encode(digests.sha256)),
     ];
     Ok(candidates.into_iter().find(|path| {
         path != target
