@@ -100,7 +100,14 @@ sub pom_fails($args, $desc, $expect = undef) {
 
 sub add_package($name, $version) {
     run_command(
-        ['perl', "$script_dir/setup-test-repo.pl", "$testdir/fixture", '--add-package', $name, $version],
+        [
+            'perl',
+            "$script_dir/setup-test-repo.pl",
+            "$testdir/fixture",
+            '--add-package',
+            $name,
+            $version,
+        ],
         quiet => 1,
     );
 }
@@ -243,7 +250,12 @@ subtest "legacy verify-bool config compat" => sub {
     # with the key canonicalized to `verify-mode` and the value to a mode name.
     my $legacy_cfg = "$testdir/legacy.cfg";
     my %spellings = (
-        true => 'full', yes => 'full', 1 => 'full', false => 'none', no => 'none', 0 => 'none',
+        true => 'full',
+        yes => 'full',
+        1 => 'full',
+        false => 'none',
+        no => 'none',
+        0 => 'none',
     );
     open(my $fh, '>', $legacy_cfg) or die "open: $!\n";
     for my $spelling (sort keys %spellings) {
@@ -262,8 +274,11 @@ subtest "legacy verify-bool config compat" => sub {
     like($out, qr/legacy-true/, "legacy 'verify' config loaded via alias");
     for my $spelling (sort keys %spellings) {
         $out = pom_ok("config mirror show --id legacy-$spelling --output-format json-pretty");
-        like($out, qr/"verify-mode": "$spellings{$spelling}"/,
-            "verify $spelling maps to $spellings{$spelling}");
+        like(
+            $out,
+            qr/"verify-mode": "$spellings{$spelling}"/,
+            "verify $spelling maps to $spellings{$spelling}",
+        );
         unlike($out, qr/"verify":/, "old verify key not emitted");
     }
 
@@ -272,7 +287,11 @@ subtest "legacy verify-bool config compat" => sub {
     pom_ok("config mirror update --id legacy-true --sync true");
     my $written = PVE::Tools::file_get_contents($legacy_cfg);
     unlike($written, qr/^\tverify /m, "the old key is not written back");
-    unlike($written, qr/^\tverify-mode (?!full$|none$)/m, "nor is an old spelling under the new key");
+    unlike(
+        $written,
+        qr/^\tverify-mode (?!full$|none$)/m,
+        "nor is an old spelling under the new key",
+    );
 };
 
 subtest "signature verification rejects wrong key" => sub {
@@ -344,8 +363,12 @@ subtest "snapshot creation" => sub {
     # the listing says which snapshot the stable path serves, nobody should have to readlink
     like($out, qr/^- \Q$snap1\E \[last\]$/m, "the listing marks the latest symlink's target");
     my $data = pom_json("mirror snapshot list test-mirror");
-    is($data->{mirrors}[0]{'latest-symlink'}{name}, 'last', "JSON listing names the symlink");
-    is($data->{mirrors}[0]{'latest-symlink'}{snapshot}, $snap1, "and its target");
+    is(
+        $data->{mirrors}->[0]->{'latest-symlink'}->{name},
+        'last',
+        "JSON listing names the symlink",
+    );
+    is($data->{mirrors}->[0]->{'latest-symlink'}->{snapshot}, $snap1, "and its target");
 };
 
 subtest "second snapshot + re-use" => sub {
@@ -369,7 +392,11 @@ subtest "second snapshot + re-use" => sub {
     like($out, qr/Rotating temp\. snapshot/, "second snapshot created");
     ok(!-e "$mirror_dir/.downloads", "a partial download of a crashed run is removed");
     ok(!-e $stale, "and the tree of the interrupted run");
-    like($out, qr/Removed "2020-01-01T00:00:00Z\.tmp", left behind by an interrupted/, "saying so");
+    like(
+        $out,
+        qr/Removed "2020-01-01T00:00:00Z\.tmp", left behind by an interrupted/,
+        "saying so",
+    );
 
     $out = pom_ok("mirror snapshot list test-mirror");
     like($out, qr/2 snapshots/, "two snapshots listed");
@@ -399,7 +426,8 @@ subtest "named snapshots" => sub {
         "mirror snapshot name test-mirror '$snap1' my-name", "duplicate name rejected",
     );
     pom_fails(
-        "mirror snapshot name test-mirror '$snap1' last", "latest-symlink name rejected",
+        "mirror snapshot name test-mirror '$snap1' last",
+        "latest-symlink name rejected",
         qr/collides with the latest-symlink name/,
     );
     # The name is reserved for the symlink even while none exists on disk, as right after a
@@ -522,23 +550,25 @@ subtest "snapshot diff --packages" => sub {
     );
     like($out, qr/\+ test-baz:amd64 1\.0-1/, "new package listed as added");
     like(
-        $out,
-        qr/~ test-bar:amd64 2\.0-1 -> 2\.1-1/,
-        "bumped package listed as changed",
+        $out, qr/~ test-bar:amd64 2\.0-1 -> 2\.1-1/, "bumped package listed as changed",
     );
 
     my $data = pom_json("mirror snapshot diff test-mirror '$snap1' '$snap_pkg' --packages");
     is_deeply(
-        $data->{binary}{added},
+        $data->{binary}->{added},
         [{ 'name' => 'test-baz:amd64', 'old-versions' => [], 'new-versions' => ['1.0-1'] }],
         "JSON diff lists added binary package",
     );
     is_deeply(
-        $data->{binary}{changed},
-        [{ 'name' => 'test-bar:amd64', 'old-versions' => ['2.0-1'], 'new-versions' => ['2.1-1'] }],
+        $data->{binary}->{changed},
+        [{
+            'name' => 'test-bar:amd64',
+            'old-versions' => ['2.0-1'],
+            'new-versions' => ['2.1-1'],
+        }],
         "JSON diff lists changed binary package",
     );
-    is_deeply($data->{source}{added}, [], "JSON diff lists no source changes");
+    is_deeply($data->{source}->{added}, [], "JSON diff lists no source changes");
 
     # The file-level diff of the same pair is checked here rather than in the "snapshot diff"
     # subtest because that one compares two identical snapshots. Changed entries report the
@@ -559,7 +589,7 @@ subtest "snapshot diff --packages" => sub {
         (grep { m{/test-bar_2\.0-1_amd64\.deb$} } @removed),
         "superseded package file listed as removed",
     );
-    ok($data->{added}[0]{size} > 0, "added file entries report a real size");
+    ok($data->{added}->[0]->{size} > 0, "added file entries report a real size");
 
     # changed entries carry the absolute size DIFFERENCE, not a size; assert the value against
     # the two files on disk rather than merely that the key exists
@@ -567,9 +597,12 @@ subtest "snapshot diff --packages" => sub {
     my $idx = 'dists/testing/main/binary-amd64/Packages';
     my $old_size = -s "$mirror_dir/$snap1/$idx";
     my $new_size = -s "$mirror_dir/$snap_pkg/$idx";
-    is($changed{$idx}, abs($new_size - $old_size),
-        "changed entry reports the absolute size difference");
-    ok(!exists $data->{changed}[0]{size}, "changed file entries carry no bare file size");
+    is(
+        $changed{$idx},
+        abs($new_size - $old_size),
+        "changed entry reports the absolute size difference",
+    );
+    ok(!exists $data->{changed}->[0]->{size}, "changed file entries carry no bare file size");
 
     # some repository build tools ship only compressed indices; simulate that by dropping the
     # plain index from the new snapshot and check the diff falls back to Packages.gz
@@ -625,7 +658,8 @@ subtest "snapshot diff --packages" => sub {
 
 subtest "snapshot removal" => sub {
     my $data = pom_json("mirror snapshot remove test-mirror '$snap2'");
-    is_deeply($data->{'removed-names'}, ['latest-good'], "JSON removal reports cleaned-up name");
+    is_deeply($data->{'removed-names'}, ['latest-good'],
+        "JSON removal reports cleaned-up name");
     ok(!exists $data->{'latest-symlink'}, "latest symlink untouched, not reported");
     ok(!exists $data->{'cleanup-errors'}, "a clean removal lists no cleanup errors");
     ok(!-l "$mirror_dir/latest-good", "named symlink cleaned up on remove");
@@ -674,7 +708,9 @@ subtest "verify pool" => sub {
     like($out, qr/^checking $n pool files/m, "size mode skips the checksum read");
 
     pom_fails(
-        "mirror verify test-mirror --mode none", "verify rejects 'none' mode", qr/'mode'/,
+        "mirror verify test-mirror --mode none",
+        "verify rejects 'none' mode",
+        qr/'mode'/,
     );
 
     # A same-length byte flip: full mode has to find it and fail the command, size mode cannot.
@@ -684,7 +720,8 @@ subtest "verify pool" => sub {
     sysseek($fh, 0, 0);
     syswrite($fh, chr(ord($byte) ^ 0xff)) or die "write: $!\n";
     $out = pom_fails(
-        "mirror verify test-mirror", "full verify fails on a damaged file",
+        "mirror verify test-mirror",
+        "full verify fails on a damaged file",
         qr/1 file\(s\) failed verification/,
     );
     like($out, qr/Total: \d+ verified, 1 failed/, "and counts it");
@@ -700,8 +737,8 @@ subtest "verify pool" => sub {
     is($data->{failed}, 0, "JSON verify reports no failures");
     is($data->{errors}, 0, "JSON verify reports no unopenable pools");
     is($data->{verified}, $n, "JSON verify checked every pool inode");
-    is($data->{pools}[0]{id}, 'test-mirror', "JSON verify has a per-pool entry");
-    is($data->{pools}[0]{verified}, $data->{verified}, "per-pool count matches the total");
+    is($data->{pools}->[0]->{id}, 'test-mirror', "JSON verify has a per-pool entry");
+    is($data->{pools}->[0]->{verified}, $data->{verified}, "per-pool count matches the total");
 };
 
 subtest "gc reclaims stale publish tempfile" => sub {
@@ -739,7 +776,7 @@ subtest "garbage collection" => sub {
     is($data->{'removed-files'}, 0, "JSON gc reports zero removed files");
     is($data->{'removed-bytes'}, 0, "JSON gc reports zero removed bytes");
     is($data->{errors}, 0, "JSON gc reports zero errors");
-    is($data->{mirrors}[0]{id}, 'test-mirror', "JSON gc has per-mirror entry");
+    is($data->{mirrors}->[0]->{id}, 'test-mirror', "JSON gc has per-mirror entry");
 
     # A GC that actually removes something must keep its per-file log off stdout, or the JSON
     # document is unparseable. pom_json reads stdout only, so it fails outright on a leak.
@@ -791,7 +828,8 @@ subtest "a mirror without its link directory is restored" => sub {
     );
     like($out, qr/^test-mirror \(\d+ snapshots?\):$/m, "but still lists the others");
     my $listed = pom_json("mirror snapshot list", noerr => 1);
-    ok((grep { $_->{id} eq 'test-mirror' } $listed->{mirrors}->@*), "also in the JSON document");
+    ok((grep { $_->{id} eq 'test-mirror' } $listed->{mirrors}->@*),
+        "also in the JSON document");
     pom_ok("mirror gc");
     ok(-d "$lbase/linkdir-mirror", "the collection put the link directory back");
 
@@ -810,7 +848,11 @@ subtest "a mirror without its link directory is restored" => sub {
         . " --base-dir '$lbase'"
         . " --verify false"
         . " --sync false");
-    like(pom_ok("config mirror list"), qr/linkdir-mirror/, "an empty link directory is taken over");
+    like(
+        pom_ok("config mirror list"),
+        qr/linkdir-mirror/,
+        "an empty link directory is taken over",
+    );
     pom_ok("config mirror remove --id linkdir-mirror --remove-data true");
 };
 
@@ -848,8 +890,11 @@ subtest "config update" => sub {
     my $target_before = readlink("$mirror_dir/last");
     pom_ok("config mirror update --id test-mirror --latest-symlink-name current");
     ok(!-l "$mirror_dir/last", "renaming removed the old latest symlink");
-    is(readlink("$mirror_dir/current"), $target_before,
-        "renamed symlink still points at the same snapshot, with no create in between");
+    is(
+        readlink("$mirror_dir/current"),
+        $target_before,
+        "renamed symlink still points at the same snapshot, with no create in between",
+    );
     $out = pom_ok("mirror snapshot list test-mirror");
     unlike($out, qr/\(last\)/, "old latest symlink is not left behind as a pinned name");
     advance_time();
@@ -858,11 +903,15 @@ subtest "config update" => sub {
     $out = pom_ok("mirror snapshot list test-mirror");
     like($out, qr/ \[current\]$/m, "the listing marks the renamed symlink's target");
     my $data = pom_json("mirror snapshot list test-mirror");
-    is($data->{mirrors}[0]{id}, 'test-mirror', "JSON snapshot list carries the mirror id");
-    is($data->{mirrors}[0]{'latest-symlink'}{name}, 'current', "JSON listing has the new name");
-    ok(scalar($data->{mirrors}[0]{snapshots}->@*) > 0, "JSON snapshot list has snapshots");
+    is($data->{mirrors}->[0]->{id}, 'test-mirror', "JSON snapshot list carries the mirror id");
+    is(
+        $data->{mirrors}->[0]->{'latest-symlink'}->{name},
+        'current',
+        "JSON listing has the new name",
+    );
+    ok(scalar($data->{mirrors}->[0]->{snapshots}->@*) > 0, "JSON snapshot list has snapshots");
     ok(
-        (grep { $_->{name} eq 'tagged' } $data->{mirrors}[0]{names}->@*),
+        (grep { $_->{name} eq 'tagged' } $data->{mirrors}->[0]->{names}->@*),
         "JSON snapshot list reports pinned names",
     );
 
@@ -878,21 +927,34 @@ subtest "config update" => sub {
     # rename does.
     pom_ok("config mirror update --id test-mirror --latest-symlink-name current");
     $out = pom_ok("config mirror update --id test-mirror --delete latest-symlink-name");
-    like($out, qr/Renamed 'current' symlink to 'last'/, "deleting the name moves the symlink back");
+    like(
+        $out,
+        qr/Renamed 'current' symlink to 'last'/,
+        "deleting the name moves the symlink back",
+    );
     ok(-l "$mirror_dir/last" && !-l "$mirror_dir/current", "to the default name");
     # later subtests expect the name set explicitly, as it was
     pom_ok("config mirror update --id test-mirror --latest-symlink-name last");
     pom_ok("config mirror update --id test-mirror --skip-packages 'nothing-*'");
     pom_ok("config mirror update --id test-mirror --delete skip-packages");
-    unlike(pom_ok("config mirror show --id test-mirror --output-format json-pretty"),
-        qr/skip-packages/, "and removes a deleted property from the entry");
+    unlike(
+        pom_ok("config mirror show --id test-mirror --output-format json-pretty"),
+        qr/skip-packages/,
+        "and removes a deleted property from the entry",
+    );
 
     pom_ok("config mirror update --id test-mirror --use-subscription pve");
-    like(pom_ok("config mirror show --id test-mirror --output-format json-pretty"),
-        qr/"use-subscription": "pve"/, "an update sets use-subscription");
+    like(
+        pom_ok("config mirror show --id test-mirror --output-format json-pretty"),
+        qr/"use-subscription": "pve"/,
+        "an update sets use-subscription",
+    );
     pom_ok("config mirror update --id test-mirror --delete use-subscription");
-    unlike(pom_ok("config mirror show --id test-mirror --output-format json-pretty"),
-        qr/use-subscription/, "and a deletion removes it again");
+    unlike(
+        pom_ok("config mirror show --id test-mirror --output-format json-pretty"),
+        qr/use-subscription/,
+        "and a deletion removes it again",
+    );
 
     pom_fails(
         "config mirror update --id test-mirror --skip-packages 'x-*' --delete skip-packages",
@@ -904,8 +966,11 @@ subtest "config update" => sub {
         "a request timeout beyond a week is refused",
         qr/604800/,
     );
-    unlike(pom_ok("config mirror show --id test-mirror --output-format json-pretty"),
-        qr/skip-packages|request-timeout/, "neither changed anything");
+    unlike(
+        pom_ok("config mirror show --id test-mirror --output-format json-pretty"),
+        qr/skip-packages|request-timeout/,
+        "neither changed anything",
+    );
 };
 
 subtest "corrupt pool file is repaired in place" => sub {
@@ -920,8 +985,8 @@ subtest "corrupt pool file is repaired in place" => sub {
     my $ino = (stat($deb))[1];
     my $good = PVE::Tools::file_get_contents($deb);
 
-    my ($pool_file) = grep { -f $_ && (stat($_))[1] == $ino }
-        glob("$base/.pool/sha256/* $base/.pool/sha512/*");
+    my ($pool_file) =
+        grep { -f $_ && (stat($_))[1] == $ino } glob("$base/.pool/sha256/* $base/.pool/sha512/*");
     ok($pool_file, "found the pool entry backing that package");
 
     # truncating write, so the corruption lands in the shared inode rather than a new one
@@ -935,11 +1000,16 @@ subtest "corrupt pool file is repaired in place" => sub {
     $out = pom_ok("mirror snapshot create test-mirror");
     like($out, qr/Repairing damaged pool file/, "the damage was found and repaired");
     is((stat($pool_file))[1], $ino, "the repair kept the pool inode");
-    is(PVE::Tools::file_get_contents($deb), $good, "the older snapshot has correct content again");
+    is(
+        PVE::Tools::file_get_contents($deb),
+        $good,
+        "the older snapshot has correct content again",
+    );
 
     pom_ok("mirror gc test-mirror");
     ok(-f $deb, "the repaired file survives garbage collection");
-    is(PVE::Tools::file_get_contents($deb), $good, "and still has the right content afterwards");
+    is(PVE::Tools::file_get_contents($deb), $good,
+        "and still has the right content afterwards");
     # An index reaches the pool through a different path than a package: snapshot creation
     # serves it from a shortcut that reads the stored copy directly, and that shortcut has to
     # fetch a damaged index again rather than fail the whole run on it.
@@ -963,15 +1033,24 @@ subtest "corrupt pool file is repaired in place" => sub {
 
     advance_time();
     $out = pom_ok("mirror snapshot create test-mirror");
-    like($out, qr/failed verification, fetching it again/,
-        "the damaged index is reported, not fatal");
+    like(
+        $out,
+        qr/failed verification, fetching it again/,
+        "the damaged index is reported, not fatal",
+    );
     is((stat($index_pool))[1], $index_ino, "the index repair kept the pool inode");
-    is(PVE::Tools::file_get_contents($index), $index_good,
-        "the snapshot that already linked the index is correct again");
+    is(
+        PVE::Tools::file_get_contents($index),
+        $index_good,
+        "the snapshot that already linked the index is correct again",
+    );
 
     pom_ok("mirror gc test-mirror");
-    is(PVE::Tools::file_get_contents($index), $index_good,
-        "and the repaired index survives garbage collection");
+    is(
+        PVE::Tools::file_get_contents($index),
+        $index_good,
+        "and the repaired index survives garbage collection",
+    );
 
     # Without verification a stored compressed index is used unchecked, and only reading it
     # shows damage. It has to be fetched again then, rather than fail this and every following
@@ -992,7 +1071,8 @@ subtest "corrupt pool file is repaired in place" => sub {
         close($flip_fh);
         advance_time();
         $out = pom_ok("mirror snapshot create test-mirror");
-        like($out, qr/is unusable, fetching it again/, "an unverified damaged index is fetched");
+        like($out, qr/is unusable, fetching it again/,
+            "an unverified damaged index is fetched");
         is((stat($gz_pool))[1], $gz_ino, "into the inode it had");
         is(PVE::Tools::file_get_contents($gz), $gz_good, "repairing it for the older snapshot");
         pom_ok("config mirror update --id test-mirror --verify-mode full");
@@ -1031,13 +1111,23 @@ subtest "corrupt pool file is repaired in place" => sub {
     is(scalar(@repairs), 2, "size mode repaired both index forms");
     is((stat($index_pool))[1], $index_ino, "the uncompressed index kept its inode");
     is((stat($gz_pool))[1], $gz_ino, "the compressed index kept its inode");
-    is(PVE::Tools::file_get_contents($index), $index_good,
-        "the older snapshot's uncompressed index is complete again");
-    is(PVE::Tools::file_get_contents($gz), $gz_good,
-        "the older snapshot's compressed index is complete again");
+    is(
+        PVE::Tools::file_get_contents($index),
+        $index_good,
+        "the older snapshot's uncompressed index is complete again",
+    );
+    is(
+        PVE::Tools::file_get_contents($gz),
+        $gz_good,
+        "the older snapshot's compressed index is complete again",
+    );
     my $new = (pom_ok("mirror snapshot list test-mirror") =~ /^- (\S+)/mg)[-1];
-    is(PVE::Tools::file_get_contents("$mirror_dir/$new/dists/testing/main/binary-amd64/Packages"),
-        $index_good, "the new snapshot got the complete index, not the truncated one");
+    is(
+        PVE::Tools::file_get_contents(
+            "$mirror_dir/$new/dists/testing/main/binary-amd64/Packages"),
+        $index_good,
+        "the new snapshot got the complete index, not the truncated one",
+    );
 
     # Damage that keeps the size passes the size check, and only reading the index shows it. It
     # has to be fetched again then, rather than fail this and every following creation.
@@ -1049,7 +1139,11 @@ subtest "corrupt pool file is repaired in place" => sub {
     close($flip_fh);
     advance_time();
     $out = pom_ok("mirror snapshot create test-mirror");
-    like($out, qr/is unusable, fetching it again/, "a damaged index of the right size is fetched");
+    like(
+        $out,
+        qr/is unusable, fetching it again/,
+        "a damaged index of the right size is fetched",
+    );
     is((stat($gz_pool))[1], $gz_ino, "into the inode it had");
     is(PVE::Tools::file_get_contents($gz), $gz_good, "repairing it for the older snapshot");
 
@@ -1078,8 +1172,8 @@ subtest "corrupt pool file is repaired in place" => sub {
     my $contents = "$mirror_dir/$new/dists/testing/main/Contents-amd64";
     my $contents_good = PVE::Tools::file_get_contents($contents);
     my $contents_gz_good = PVE::Tools::file_get_contents("$contents.gz");
-    my %pool_by_ino = map { (stat($_))[1] => $_ } grep { -f $_ }
-        glob("$base/.pool/sha256/* $base/.pool/sha512/*");
+    my %pool_by_ino = map { (stat($_))[1] => $_ }
+        grep { -f $_ } glob("$base/.pool/sha256/* $base/.pool/sha512/*");
     my $contents_pool = $pool_by_ino{ (stat($contents))[1] };
     my $contents_gz_pool = $pool_by_ino{ (stat("$contents.gz"))[1] };
     ok($contents_pool && $contents_gz_pool, "found the pool entries of both Contents forms");
@@ -1094,8 +1188,11 @@ subtest "corrupt pool file is repaired in place" => sub {
     close($flip_fh);
     advance_time();
     $out = pom_ok("mirror snapshot create test-mirror");
-    like($out, qr/cached '[^']*Contents-amd64\.gz' is unusable, fetching it again/,
-        "a damaged Contents index is fetched again");
+    like(
+        $out,
+        qr/cached '[^']*Contents-amd64\.gz' is unusable, fetching it again/,
+        "a damaged Contents index is fetched again",
+    );
     is(PVE::Tools::file_get_contents($contents), $contents_good, "which repairs both forms");
     is(PVE::Tools::file_get_contents("$contents.gz"), $contents_gz_good, "in place");
 
@@ -1106,9 +1203,12 @@ subtest "corrupt pool file is repaired in place" => sub {
     advance_time();
     pom_ok("mirror snapshot create test-mirror");
     $new = (pom_ok("mirror snapshot list test-mirror") =~ /^- (\S+)/mg)[-1];
-    ok(-f "$mirror_dir/$new/dists/testing/main/Contents-amd64.gz",
-        "an index listed in compressed form only is stored");
-    ok(!-e "$mirror_dir/$new/dists/testing/main/Contents-amd64", "without an uncompressed form");
+    ok(
+        -f "$mirror_dir/$new/dists/testing/main/Contents-amd64.gz",
+        "an index listed in compressed form only is stored",
+    );
+    ok(!-e "$mirror_dir/$new/dists/testing/main/Contents-amd64",
+        "without an uncompressed form");
 
     # later subtests expect the repository as it was
     unlink("$fixture_main/Contents-amd64.gz") or die "unlink Contents: $!\n";
@@ -1132,8 +1232,13 @@ subtest "inconsistent repository metadata cannot corrupt the pool" => sub {
     # what the download decompresses to has the old entry's name but not its content.
     run_command(
         [
-            'perl', "$script_dir/setup-test-repo.pl", "$testdir/fixture",
-            '--add-package', 'test-stale', '5.0-1', '--stale-uncompressed-index',
+            'perl',
+            "$script_dir/setup-test-repo.pl",
+            "$testdir/fixture",
+            '--add-package',
+            'test-stale',
+            '5.0-1',
+            '--stale-uncompressed-index',
         ],
         quiet => 1,
     );
@@ -1143,7 +1248,11 @@ subtest "inconsistent repository metadata cannot corrupt the pool" => sub {
         "an index that does not match its uncompressed reference fails the run",
         qr/does not match the repository's reference for 'main\/binary-amd64\/Packages'/,
     );
-    is(PVE::Tools::file_get_contents($index), $index_good, "the older snapshot's index is intact");
+    is(
+        PVE::Tools::file_get_contents($index),
+        $index_good,
+        "the older snapshot's index is intact",
+    );
     is((stat($index))[1], $index_ino, "and still the same inode");
 
     # The failed run left the new compressed index in the pool, next to the stale entry for the
@@ -1157,7 +1266,11 @@ subtest "inconsistent repository metadata cannot corrupt the pool" => sub {
             qr/does not match the repository's reference for 'main\/binary-amd64\/Packages'/,
         );
     }
-    is(PVE::Tools::file_get_contents($index), $index_good, "the older snapshot's index is intact");
+    is(
+        PVE::Tools::file_get_contents($index),
+        $index_good,
+        "the older snapshot's index is intact",
+    );
 
     add_package('test-stale', '5.0-2');
     advance_time();
@@ -1172,9 +1285,15 @@ subtest "inconsistent repository metadata cannot corrupt the pool" => sub {
     my $foo_ino = (stat($foo))[1];
     run_command(
         [
-            'perl', "$script_dir/setup-test-repo.pl", "$testdir/fixture",
-            '--add-package', 'test-mixed', '6.0-1',
-            '--forge-sha256', 'test-mixed', Digest::SHA::sha256_hex($foo_good),
+            'perl',
+            "$script_dir/setup-test-repo.pl",
+            "$testdir/fixture",
+            '--add-package',
+            'test-mixed',
+            '6.0-1',
+            '--forge-sha256',
+            'test-mixed',
+            Digest::SHA::sha256_hex($foo_good),
         ],
         quiet => 1,
     );
@@ -1184,8 +1303,11 @@ subtest "inconsistent repository metadata cannot corrupt the pool" => sub {
         "a package whose digests belong to different files fails the run",
         qr/SHA(256|512) mismatch/,
     );
-    is(PVE::Tools::file_get_contents($foo), $foo_good,
-        "the package whose SHA256 was forged onto another one is intact");
+    is(
+        PVE::Tools::file_get_contents($foo),
+        $foo_good,
+        "the package whose SHA256 was forged onto another one is intact",
+    );
     is((stat($foo))[1], $foo_ino, "and still the same inode");
 
     add_package('test-mixed', '6.0-2');
@@ -1199,7 +1321,11 @@ subtest "latest-symlink override on snapshot creation" => sub {
     advance_time();
     $out = pom_ok("mirror snapshot create test-mirror --latest-symlink false");
     unlike($out, qr/Updated 'last' symlink/, "the override skipped the symlink update");
-    is(readlink("$mirror_dir/last"), $before, "the latest symlink stayed on the previous snapshot");
+    is(
+        readlink("$mirror_dir/last"),
+        $before,
+        "the latest symlink stayed on the previous snapshot",
+    );
 
     # The symlink name is a property of the mirror, not of a run: a name only one run maintained
     # would be left behind as a stray link, so there is no per-run name.
@@ -1242,12 +1368,17 @@ subtest "removal falls back to an older snapshot only" => sub {
         . " --verify false"
         . " --sync false");
     my $fdir = "$fbase/fallback-mirror";
-    my ($s1, $s2, $t) = ('2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z', '2026-01-03T00:00:00Z');
+    my ($s1, $s2, $t) =
+        ('2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z', '2026-01-03T00:00:00Z');
     make_path("$fdir/$s1", "$fdir/$s2", "$fdir/$t");
     symlink($s2, "$fdir/last") or die "symlink: $!\n";
 
     $out = pom_ok("mirror snapshot remove fallback-mirror $s2");
-    like($out, qr/Updated 'last' symlink -> \Q$s1\E/, "the symlink fell back to the older snapshot");
+    like(
+        $out,
+        qr/Updated 'last' symlink -> \Q$s1\E/,
+        "the symlink fell back to the older snapshot",
+    );
     is(readlink("$fdir/last"), $s1, "not to the newer one kept off the stable path");
 
     # A symlink made by hand may use an absolute target for the same snapshot, which serves it
@@ -1274,15 +1405,23 @@ subtest "source packages sharing an orig tarball are fetched once" => sub {
     # batch, which is what keeps the second revision from fetching the tarball again.
     run_command(
         [
-            'perl', "$script_dir/setup-test-repo.pl", "$testdir/fixture",
-            '--add-source', 'test-src', '1.0-1',
+            'perl',
+            "$script_dir/setup-test-repo.pl",
+            "$testdir/fixture",
+            '--add-source',
+            'test-src',
+            '1.0-1',
         ],
         quiet => 1,
     );
     run_command(
         [
-            'perl', "$script_dir/setup-test-repo.pl", "$testdir/fixture",
-            '--add-source', 'test-src', '1.0-2',
+            'perl',
+            "$script_dir/setup-test-repo.pl",
+            "$testdir/fixture",
+            '--add-source',
+            'test-src',
+            '1.0-2',
         ],
         quiet => 1,
     );
@@ -1299,11 +1438,13 @@ subtest "source packages sharing an orig tarball are fetched once" => sub {
 
     my $snap = readlink("$base/src-mirror/last") // 'MISSING';
     my $pool = "$base/src-mirror/$snap/pool/main";
-    ok(-f "$pool/test-src_1.0-1.dsc" && -f "$pool/test-src_1.0-2.dsc",
-        "both revisions are in the snapshot");
+    ok(
+        -f "$pool/test-src_1.0-1.dsc" && -f "$pool/test-src_1.0-2.dsc",
+        "both revisions are in the snapshot",
+    );
     ok(-f "$pool/test-src_1.0.orig.tar.xz", "so is the shared orig tarball");
-    my @orig_gets = PVE::Tools::file_get_contents($http_log)
-        =~ m{"GET /pool/main/test-src_1\.0\.orig\.tar\.xz }g;
+    my @orig_gets = PVE::Tools::file_get_contents($http_log) =~
+        m{"GET /pool/main/test-src_1\.0\.orig\.tar\.xz }g;
     is(scalar(@orig_gets), 1, "the shared orig tarball was downloaded exactly once");
 
     pom_ok("config mirror remove --id src-mirror --remove-data true");
@@ -1322,8 +1463,11 @@ subtest "a stalled request runs into the configured timeout" => sub {
     cmp_ok($took, '<', 60, "rather than waiting for the default");
 
     pom_ok("config mirror update --id timeout-mirror --delete request-timeout");
-    unlike(pom_ok("config mirror show --id timeout-mirror --output-format json-pretty"),
-        qr/request-timeout/, "--delete resets the setting");
+    unlike(
+        pom_ok("config mirror show --id timeout-mirror --output-format json-pretty"),
+        qr/request-timeout/,
+        "--delete resets the setting",
+    );
 
     release_stalling_mirror('timeout-mirror');
     remove_stalling_mirror('timeout-mirror');
@@ -1335,7 +1479,10 @@ subtest "concurrent snapshot creation" => sub {
     # to be turned away by a lock of its own.
     my $lockfile = "$base/.test-mirror.lck";
     ok(-e $lockfile, "the lock file sits next to the mirror dir, not inside it");
-    ok(!-e "$mirror_dir/.test-mirror.lck", "nothing was placed where the pool scan would see it");
+    ok(
+        !-e "$mirror_dir/.test-mirror.lck",
+        "nothing was placed where the pool scan would see it",
+    );
 
     open(my $fh, '+<', $lockfile) or die "open $lockfile: $!\n";
     flock($fh, 2) or die "flock: $!\n";
@@ -1387,20 +1534,38 @@ subtest "snapshot lifecycle operations serialize per mirror" => sub {
     my $victim = $snaps[0];
 
     my $busy = qr/another snapshot operation is probably still running/;
-    pom_fails("mirror snapshot remove test-mirror '$victim'",
-        "snapshot removal takes the per-mirror lock", $busy);
-    pom_fails("mirror snapshot prune test-mirror --keep-last 1",
-        "pruning takes the per-mirror lock", $busy);
-    pom_fails("mirror snapshot name test-mirror '$victim' locked-out",
-        "naming a snapshot takes the per-mirror lock", $busy);
-    pom_fails("config mirror update --id test-mirror --latest-symlink-name current",
-        "a latest-symlink rename takes the per-mirror lock", $busy);
-    pom_fails("config mirror remove --id test-mirror --remove-data true",
-        "removing the whole mirror takes the per-mirror lock", $busy);
+    pom_fails(
+        "mirror snapshot remove test-mirror '$victim'",
+        "snapshot removal takes the per-mirror lock",
+        $busy,
+    );
+    pom_fails(
+        "mirror snapshot prune test-mirror --keep-last 1",
+        "pruning takes the per-mirror lock",
+        $busy,
+    );
+    pom_fails(
+        "mirror snapshot name test-mirror '$victim' locked-out",
+        "naming a snapshot takes the per-mirror lock",
+        $busy,
+    );
+    pom_fails(
+        "config mirror update --id test-mirror --latest-symlink-name current",
+        "a latest-symlink rename takes the per-mirror lock",
+        $busy,
+    );
+    pom_fails(
+        "config mirror remove --id test-mirror --remove-data true",
+        "removing the whole mirror takes the per-mirror lock",
+        $busy,
+    );
     # a base-dir change moves the lock file itself, so it has to take the old lock or the
     # operation holding it becomes invisible to everything started afterwards
-    pom_fails("config mirror update --id test-mirror --base-dir '$base-moved'",
-        "changing base-dir takes the per-mirror lock", $busy);
+    pom_fails(
+        "config mirror update --id test-mirror --base-dir '$base-moved'",
+        "changing base-dir takes the per-mirror lock",
+        $busy,
+    );
     # a medium sync walks the mirror's whole link tree against one catalog of its pool, which a
     # snapshot creation adding files meanwhile would make it fail over
     my $medium_dir = "$testdir/lock-medium";
@@ -1457,8 +1622,11 @@ subtest "a running creation holds the mirror lock" => sub {
         "mirror snapshot create stall-mirror",
         "mirror snapshot remove stall-mirror 2026-01-01T00:00:00Z",
     ) {
-        pom_fails($cmd, "'$cmd' is refused while it runs",
-            qr/another snapshot operation is probably still running/);
+        pom_fails(
+            $cmd,
+            "'$cmd' is refused while it runs",
+            qr/another snapshot operation is probably still running/,
+        );
     }
 
     release_stalling_mirror('stall-mirror');
@@ -1570,7 +1738,8 @@ subtest "create-all processes the mirrors in id order" => sub {
         my @summarized = $summary =~ /^(\S+-mirror): OK$/mg;
         is_deeply(\@summarized, \@ids, "and summarized in that order");
     }
-    pom_ok("config mirror remove --id $_ --remove-data true") for qw(aaa-mirror bbb-mirror zzz-mirror);
+    pom_ok("config mirror remove --id $_ --remove-data true")
+        for qw(aaa-mirror bbb-mirror zzz-mirror);
 };
 
 # no more snapshot creates needed, stop the HTTP server
@@ -1590,9 +1759,13 @@ subtest "snapshot pruning" => sub {
 
     my $data = pom_json("mirror snapshot prune test-mirror --keep-last 1 --dry-run");
     ok($data->{'dry-run'}, "JSON prune reports the dry run");
-    is(scalar($data->{mirrors}[0]{snapshots}->@*), $before, "JSON prune decides on every snapshot");
+    is(
+        scalar($data->{mirrors}->[0]->{snapshots}->@*),
+        $before,
+        "JSON prune decides on every snapshot",
+    );
     ok($data->{removed} > 0, "JSON prune would remove something");
-    my ($kept_entry) = grep { $_->{keep} } $data->{mirrors}[0]{snapshots}->@*;
+    my ($kept_entry) = grep { $_->{keep} } $data->{mirrors}->[0]->{snapshots}->@*;
     ok($kept_entry->{reason}, "kept entries carry a keep reason");
 
     $out = pom_ok("mirror snapshot list test-mirror");
@@ -1623,12 +1796,14 @@ subtest "prune keeps what the latest symlink serves" => sub {
         . " --verify false"
         . " --sync false");
     my $ldir = "$lbase/prune-latest";
-    my ($s1, $s2, $t) = ('2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z', '2026-01-03T00:00:00Z');
+    my ($s1, $s2, $t) =
+        ('2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z', '2026-01-03T00:00:00Z');
     make_path("$ldir/$s1", "$ldir/$s2", "$ldir/$t");
     symlink($s2, "$ldir/last") or die "symlink: $!\n";
 
     $out = pom_ok("mirror snapshot prune prune-latest --keep-last 1 --dry-run");
-    like($out, qr/^keep:\s+\Q$t\E \(keep-last\)$/m, "the newest snapshot is kept by the option");
+    like($out, qr/^keep:\s+\Q$t\E \(keep-last\)$/m,
+        "the newest snapshot is kept by the option");
     like($out, qr/^keep:\s+\Q$s2\E \(latest-symlink\)$/m, "the served one for the symlink");
     like($out, qr/^remove: \Q$s1\E$/m, "and the rest goes");
 
@@ -1642,7 +1817,8 @@ subtest "prune keeps what the latest symlink serves" => sub {
     unlink("$ldir/last") or die "unlink: $!\n";
     symlink(abs_path("$ldir/$s2"), "$ldir/last") or die "symlink: $!\n";
     $out = pom_ok("mirror snapshot prune prune-latest --keep-last 1 --dry-run");
-    like($out, qr/^keep:\s+\Q$s2\E \(latest-symlink\)$/m, "an absolute target is protected too");
+    like($out, qr/^keep:\s+\Q$s2\E \(latest-symlink\)$/m,
+        "an absolute target is protected too");
 
     pom_ok("config mirror remove --id prune-latest --remove-data true");
 };
@@ -1652,7 +1828,8 @@ subtest "prune-all" => sub {
     # single-mirror command.
     my $data = pom_json("mirror snapshot prune-all --keep-last 1 --dry-run");
     ok($data->{'dry-run'}, "prune-all reports the dry run");
-    ok((grep { $_->{id} eq 'test-mirror' } $data->{mirrors}->@*), "prune-all covers the mirror");
+    ok((grep { $_->{id} eq 'test-mirror' } $data->{mirrors}->@*),
+        "prune-all covers the mirror");
     ok(!exists $data->{gc}, "no gc document without --gc");
     is($data->{errors}, 0, "prune-all reports no errors");
 
@@ -1660,7 +1837,7 @@ subtest "prune-all" => sub {
     # consumer can tell "collected, nothing to do" from "never ran"
     $data = pom_json("mirror snapshot prune-all --keep-last 1 --gc");
     ok(exists $data->{gc}, "gc document present when --gc ran");
-    is($data->{gc}{errors}, 0, "gc reports its own error count");
+    is($data->{gc}->{errors}, 0, "gc reports its own error count");
 
     # The configuration is a hash map, so without an imposed order every all-mirrors command
     # would process the mirrors, and attribute a shared pool to one of them, differently from
@@ -1677,13 +1854,23 @@ subtest "prune-all" => sub {
         $out = pom_ok("mirror gc");
         my @order = $out =~ /^(\S+-mirror): /mg;
         is_deeply(\@order, ['aaa-mirror', 'test-mirror'], "mirrors are collected in id order");
-        like($out, qr/^test-mirror: base dir .* already GCed/m,
-            "the shared pool is attributed to the first mirror by id");
+        like(
+            $out,
+            qr/^test-mirror: base dir .* already GCed/m,
+            "the shared pool is attributed to the first mirror by id",
+        );
     }
     $data = pom_json("mirror snapshot prune-all --keep-last 1 --gc");
-    is_deeply([map { $_->{id} } $data->{mirrors}->@*], ['aaa-mirror', 'test-mirror'],
-        "the prune-all document lists mirrors in id order");
-    is($data->{gc}{mirrors}[0]{id}, 'aaa-mirror', "and its collection is attributed the same way");
+    is_deeply(
+        [map { $_->{id} } $data->{mirrors}->@*],
+        ['aaa-mirror', 'test-mirror'],
+        "the prune-all document lists mirrors in id order",
+    );
+    is(
+        $data->{gc}->{mirrors}->[0]->{id},
+        'aaa-mirror',
+        "and its collection is attributed the same way",
+    );
 
     # The collection targets are deduplicated through a map of their own, so two mirrors on one
     # pool cannot show whether the collection is ordered too. Mirrors on pools of their own,
@@ -1700,19 +1887,26 @@ subtest "prune-all" => sub {
     }
     for (1 .. 3) {
         $out = pom_ok("mirror snapshot prune-all --keep-last 1");
-        is_deeply([$out =~ /^Pruning '(\S+)'/mg],
+        is_deeply(
+            [$out =~ /^Pruning '(\S+)'/mg],
             ['aaa-mirror', 'bbb-mirror', 'test-mirror', 'zzz-mirror'],
-            "prune-all processes the mirrors in id order");
+            "prune-all processes the mirrors in id order",
+        );
         $out = pom_ok("mirror gc");
-        is_deeply([$out =~ /^(\S+-mirror): /mg],
+        is_deeply(
+            [$out =~ /^(\S+-mirror): /mg],
             ['aaa-mirror', 'bbb-mirror', 'test-mirror', 'zzz-mirror'],
-            "gc processes the mirrors in id order");
+            "gc processes the mirrors in id order",
+        );
         $data = pom_json("mirror snapshot prune-all --keep-last 1 --gc");
-        is_deeply([map { $_->{id} } $data->{gc}{mirrors}->@*],
+        is_deeply(
+            [map { $_->{id} } $data->{gc}->{mirrors}->@*],
             ['aaa-mirror', 'bbb-mirror', 'zzz-mirror'],
-            "the pools are collected in the id order of the mirrors attributed to them");
+            "the pools are collected in the id order of the mirrors attributed to them",
+        );
     }
-    pom_ok("config mirror remove --id $_ --remove-data true") for qw(aaa-mirror bbb-mirror zzz-mirror);
+    pom_ok("config mirror remove --id $_ --remove-data true")
+        for qw(aaa-mirror bbb-mirror zzz-mirror);
 };
 
 subtest "prune reports its work when garbage collection fails" => sub {
@@ -1734,15 +1928,22 @@ subtest "prune reports its work when garbage collection fails" => sub {
         "a failed garbage collection fails the command",
         qr/garbage collection failed/,
     );
-    like($out, qr/^remove: \Q2026-02-02T02:02:02Z\E/m, "the report still lists what was removed");
+    like(
+        $out,
+        qr/^remove: \Q2026-02-02T02:02:02Z\E/m,
+        "the report still lists what was removed",
+    );
     ok(!-d $snap_dir, "and the snapshot really is gone");
 
     mkdir($snap_dir) or die "mkdir $snap_dir: $!\n";
     my $data = pom_json("mirror snapshot prune test-mirror --keep-last 1 --gc", noerr => 1);
     ok($data, "a JSON document is emitted even though the collection failed");
     is($data->{errors}, 0, "no snapshot removal failed");
-    is($data->{gc}{errors}, 1, "the collection failure is counted separately");
-    ok((grep { !$_->{keep} } $data->{mirrors}[0]{snapshots}->@*), "the removals are documented");
+    is($data->{gc}->{errors}, 1, "the collection failure is counted separately");
+    ok(
+        (grep { !$_->{keep} } $data->{mirrors}->[0]->{snapshots}->@*),
+        "the removals are documented",
+    );
 
     unlink($bogus) or die "unlink $bogus: $!\n";
     pom_ok("mirror gc test-mirror");
@@ -1778,7 +1979,7 @@ subtest "removal reports what it could not clean up" => sub {
     make_path("$cdir/$newer");
     my $data = pom_json("mirror snapshot remove cleanup-mirror $newer", noerr => 1);
     is($data->{snapshot}, $newer, "the document names the removed snapshot");
-    like($data->{'cleanup-errors'}[0], qr/adjust 'last'/, "and lists the failed step");
+    like($data->{'cleanup-errors'}->[0], qr/adjust 'last'/, "and lists the failed step");
     ok(!exists $data->{'latest-symlink'}, "without claiming a new symlink target");
 
     # A removal renames the snapshot to a hidden name before it deletes the files, so one that
@@ -1798,9 +1999,9 @@ subtest "removal reports what it could not clean up" => sub {
         $data = pom_json("mirror snapshot prune cleanup-mirror --keep-last 1", noerr => 1);
         is($data->{removed}, 1, "a removal that cannot delete every file counts as done");
         is($data->{errors}, 1, "with one error");
-        my ($entry) = grep { $_->{snapshot} eq $older } $data->{mirrors}[0]{snapshots}->@*;
+        my ($entry) = grep { $_->{snapshot} eq $older } $data->{mirrors}->[0]->{snapshots}->@*;
         like(
-            $entry->{'cleanup-errors'}[0],
+            $entry->{'cleanup-errors'}->[0],
             qr/some files of the removed snapshot are left/,
             "with the reason on the snapshot",
         );
@@ -1833,11 +2034,18 @@ subtest "removal reports what it could not clean up" => sub {
             "a removal leaving files behind fails",
             qr/removed snapshot \Q$older\E, but 1 cleanup step\(s\) failed/,
         );
-        like($out, qr/are left in .* for the next garbage collection/,
-            "saying what becomes of them");
+        like(
+            $out,
+            qr/are left in .* for the next garbage collection/,
+            "saying what becomes of them",
+        );
         ok(!-e "$cdir/$older", "the snapshot is gone nonetheless");
         ok(!-l "$cdir/pinned", "its name was removed");
-        is(readlink("$cdir/last"), $oldest, "and the latest symlink moved to the older snapshot");
+        is(
+            readlink("$cdir/last"),
+            $oldest,
+            "and the latest symlink moved to the older snapshot",
+        );
 
         # a leftover of an earlier removal of the same snapshot does not get in the way
         chmod(0755, "$hidden/dists") or die "chmod: $!\n";
@@ -1849,7 +2057,10 @@ subtest "removal reports what it could not clean up" => sub {
         make_path("$cdir/$older");
         symlink($older, "$cdir/pinned") or die "symlink: $!\n";
         chmod(0555, $cdir) or die "chmod: $!\n";
-        pom_fails("mirror snapshot remove cleanup-mirror $older", "a removal that cannot start fails");
+        pom_fails(
+            "mirror snapshot remove cleanup-mirror $older",
+            "a removal that cannot start fails",
+        );
         chmod(0755, $cdir) or die "chmod: $!\n";
         ok(-d "$cdir/$older", "the snapshot is still there");
         is(readlink("$cdir/pinned"), $older, "and so is its name");
@@ -1930,9 +2141,16 @@ subtest "removal decides from the configuration read under the lock" => sub {
     waitpid($remover, 0);
     is($?, 0, "the removal completed once the lock was released");
     my $log = PVE::Tools::file_get_contents("$testdir/reread-remove.log");
-    like($log, qr/Updated 'current' symlink -> \Q$older\E/,
-        "the removal re-pointed the renamed symlink instead of deleting it as a name");
-    is(readlink("$rdir/current") // 'MISSING', $older, "the stable path still serves a snapshot");
+    like(
+        $log,
+        qr/Updated 'current' symlink -> \Q$older\E/,
+        "the removal re-pointed the renamed symlink instead of deleting it as a name",
+    );
+    is(
+        readlink("$rdir/current") // 'MISSING',
+        $older,
+        "the stable path still serves a snapshot",
+    );
 
     pom_ok("config mirror remove --id reread-mirror --remove-data true");
 };
@@ -1960,8 +2178,10 @@ subtest "medium sync, status, diff and gc" => sub {
     pom_ok("medium sync test-medium");
     ok(-f "$medium_dir/.mirror-state", "medium statefile written");
     ok(-d "$medium_dir/test-mirror", "mirror dir synced to medium");
-    ok(!-e "$medium_dir/test-mirror/2020-01-01T00:00:00Z.tmp",
-        "the tree of an interrupted snapshot creation is not synced");
+    ok(
+        !-e "$medium_dir/test-mirror/2020-01-01T00:00:00Z.tmp",
+        "the tree of an interrupted snapshot creation is not synced",
+    );
     my @medium_pools = glob("$medium_dir/.pool_*");
     ok(@medium_pools == 1, "medium has a pool for the mirror");
 
@@ -1975,7 +2195,11 @@ subtest "medium sync, status, diff and gc" => sub {
     $out = pom_ok("medium diff test-medium");
     like($out, qr/^\t0 file\(s\) only on medium:/m, "diff shows no files only on medium");
     like($out, qr/^\t0 file\(s\) missing on medium:/m, "diff shows no files missing on medium");
-    like($out, qr/^\t0 file\(s\) diff between source and medium:/m, "diff shows no changed files");
+    like(
+        $out,
+        qr/^\t0 file\(s\) diff between source and medium:/m,
+        "diff shows no changed files",
+    );
 
     # drop a file from the medium copy: diff must detect it and a re-sync restore it
     my ($victim) = sort glob("$medium_dir/test-mirror/*/dists/testing/Release");
@@ -2045,13 +2269,15 @@ subtest "error handling" => sub {
 
     # nonexistent mirror ID
     pom_fails(
-        "mirror snapshot list no-such-mirror", "nonexistent mirror ID fails",
+        "mirror snapshot list no-such-mirror",
+        "nonexistent mirror ID fails",
         qr/no such mirror 'no-such-mirror'/,
     );
 
     # prune without any keep options
     pom_fails(
-        "mirror snapshot prune test-mirror", "prune without keep options fails",
+        "mirror snapshot prune test-mirror",
+        "prune without keep options fails",
         qr/no prune options specified/,
     );
 };
@@ -2165,14 +2391,23 @@ subtest "prune decides after taking the lifecycle lock" => sub {
     is($remove_rc, 0, "the parked removal completed");
     is($prune_rc, 0, "the prune got the lock and ran, rather than timing out");
 
-    unlike($prune_out, qr/2026-01-02T00:00:00Z/,
-        "the prune decision does not mention the removed snapshot");
-    like($prune_out, qr/keep:\s+2026-01-01T00:00:00Z/,
-        "it decided over the snapshot that actually survived");
+    unlike(
+        $prune_out,
+        qr/2026-01-02T00:00:00Z/,
+        "the prune decision does not mention the removed snapshot",
+    );
+    like(
+        $prune_out,
+        qr/keep:\s+2026-01-01T00:00:00Z/,
+        "it decided over the snapshot that actually survived",
+    );
     my @left = grep { !-l $_ } glob("$odir/*");
     is(scalar(@left), 1, "--keep-last 1 left exactly one snapshot");
-    is(readlink("$odir/last") // 'MISSING', '2026-01-01T00:00:00Z',
-        "the latest symlink points at the survivor");
+    is(
+        readlink("$odir/last") // 'MISSING',
+        '2026-01-01T00:00:00Z',
+        "the latest symlink points at the survivor",
+    );
 
     pom_ok("config mirror remove --id order-mirror --remove-data true");
 };
@@ -2197,12 +2432,19 @@ subtest "mirror removal" => sub {
         # the same goes for updating its entry, the lifecycle fields included
         pom_ok("config mirror update --id readonly-mirror --latest-symlink false");
         pom_ok("config mirror update --id readonly-mirror --base-dir '$rbase-moved'");
-        like(pom_ok("config mirror show --id readonly-mirror --output-format json-pretty"),
-            qr/"base-dir": "\Q$rbase-moved\E"/, "a read-only mirror can be updated");
+        like(
+            pom_ok("config mirror show --id readonly-mirror --output-format json-pretty"),
+            qr/"base-dir": "\Q$rbase-moved\E"/,
+            "a read-only mirror can be updated",
+        );
         pom_ok("config mirror update --id readonly-mirror --base-dir '$rbase'");
         pom_ok("config mirror remove --id readonly-mirror --remove-data false");
         chmod(0755, $rbase) or die "chmod: $!\n";
-        unlike(pom_ok("config mirror list"), qr/readonly-mirror/, "a read-only mirror is removed");
+        unlike(
+            pom_ok("config mirror list"),
+            qr/readonly-mirror/,
+            "a read-only mirror is removed",
+        );
         ok(-d "$rbase/readonly-mirror", "without its data");
     }
 

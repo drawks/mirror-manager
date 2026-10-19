@@ -35,7 +35,8 @@ use File::Temp qw(tempdir);
 
 use PVE::Tools qw(run_command file_set_contents file_get_contents);
 
-my $usage = "Usage: $0 <output-dir>"
+my $usage =
+    "Usage: $0 <output-dir>"
     . " [--add-package <name> <version> | --add-source <name> <version> | --regenerate]"
     . " [--stale-uncompressed-index] [--forge-sha256 <package> <hex>]\n";
 my $outdir = shift @ARGV // die $usage;
@@ -119,10 +120,13 @@ sub create_source($name, $version) {
 
     my $dsc = "$repo_dir/pool/main/${name}_${version}.dsc";
     my $lines = sub($digest) {
-        return join('', map {
-            my $data = file_get_contents($_);
-            sprintf(" %s %d %s\n", $digest->($data), length($data), (split m{/}, $_)[-1])
-        } ($orig, $debian));
+        return join(
+            '',
+            map {
+                my $data = file_get_contents($_);
+                sprintf(" %s %d %s\n", $digest->($data), length($data), (split m{/}, $_)[-1])
+            } ($orig, $debian),
+        );
     };
     file_set_contents(
         $dsc,
@@ -133,9 +137,12 @@ sub create_source($name, $version) {
             . "Version: $version\n"
             . "Maintainer: Test <test\@example.com>\n"
             . "Standards-Version: 4.6.2\n"
-            . "Files:\n" . $lines->(\&md5_hex)
-            . "Checksums-Sha256:\n" . $lines->(\&sha256_hex)
-            . "Checksums-Sha512:\n" . $lines->(\&sha512_hex),
+            . "Files:\n"
+            . $lines->(\&md5_hex)
+            . "Checksums-Sha256:\n"
+            . $lines->(\&sha256_hex)
+            . "Checksums-Sha512:\n"
+            . $lines->(\&sha512_hex),
     );
 }
 
@@ -151,8 +158,8 @@ sub generate_sources($sources_path) {
         my $dsc_name = (split m{/}, $dsc)[-1];
         my $files = sub($digest, $field) {
             my ($listed) = $control =~ /^$field:\n((?: .*\n)+)/m;
-            return sprintf(" %s %d %s\n", $digest->($control), length($control), $dsc_name)
-                . $listed;
+            return
+                sprintf(" %s %d %s\n", $digest->($control), length($control), $dsc_name) . $listed;
         };
         push @stanzas,
             "Package: $name\n"
@@ -163,9 +170,12 @@ sub generate_sources($sources_path) {
             . "Maintainer: Test <test\@example.com>\n"
             . "Standards-Version: 4.6.2\n"
             . "Directory: pool/main\n"
-            . "Files:\n" . $files->(\&md5_hex, 'Files')
-            . "Checksums-Sha256:\n" . $files->(\&sha256_hex, 'Checksums-Sha256')
-            . "Checksums-Sha512:\n" . $files->(\&sha512_hex, 'Checksums-Sha512');
+            . "Files:\n"
+            . $files->(\&md5_hex, 'Files')
+            . "Checksums-Sha256:\n"
+            . $files->(\&sha256_hex, 'Checksums-Sha256')
+            . "Checksums-Sha512:\n"
+            . $files->(\&sha512_hex, 'Checksums-Sha512');
     }
     file_set_contents($sources_path, join("\n", @stanzas));
 }
@@ -270,15 +280,26 @@ sub regenerate_repo() {
     unlink("$release_path.gpg", "$repo_dir/dists/$suite/InRelease");
     run_command(
         [
-            'sq', 'sign', '--signer-file', $key_file,
-            '--signature-file', "$release_path.gpg", $release_path,
+            'sq',
+            'sign',
+            '--signer-file',
+            $key_file,
+            '--signature-file',
+            "$release_path.gpg",
+            $release_path,
         ],
         quiet => 1,
     );
     run_command(
         [
-            'sq', 'sign', '--signer-file', $key_file, '--cleartext',
-            '--output', "$repo_dir/dists/$suite/InRelease", $release_path,
+            'sq',
+            'sign',
+            '--signer-file',
+            $key_file,
+            '--cleartext',
+            '--output',
+            "$repo_dir/dists/$suite/InRelease",
+            $release_path,
         ],
         quiet => 1,
     );
@@ -344,9 +365,21 @@ my $wrong_sec = "$key_dir/test-wrong-key.sec";
 my $wrong_pub = "$key_dir/test-wrong-key.pub";
 run_command(
     [
-        'sq', 'key', 'generate', '--shared-key', '--userid', 'Wrong Key <wrong@example.com>',
-        '--expiration', 'never', '--cipher-suite', 'rsa2k', '--without-password',
-        '--output', $wrong_sec, '--rev-cert', "$key_dir/test-wrong-key.rev",
+        'sq',
+        'key',
+        'generate',
+        '--shared-key',
+        '--userid',
+        'Wrong Key <wrong@example.com>',
+        '--expiration',
+        'never',
+        '--cipher-suite',
+        'rsa2k',
+        '--without-password',
+        '--output',
+        $wrong_sec,
+        '--rev-cert',
+        "$key_dir/test-wrong-key.rev",
     ],
     quiet => 1,
 );
