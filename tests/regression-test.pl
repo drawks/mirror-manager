@@ -766,6 +766,15 @@ subtest "a mirror without its link directory is restored" => sub {
         . " --verify false"
         . " --sync false");
     rmdir("$lbase/linkdir-mirror") or die "rmdir: $!\n";
+    # listing all mirrors still shows the others, but has to fail over the one it cannot list
+    $out = pom_fails(
+        "mirror snapshot list",
+        "listing all mirrors fails while one of them cannot be listed",
+        qr/Failed to list snapshots for linkdir-mirror/,
+    );
+    like($out, qr/^test-mirror \(\d+ snapshots?\):$/m, "but still lists the others");
+    my $listed = pom_json("mirror snapshot list", noerr => 1);
+    ok((grep { $_->{id} eq 'test-mirror' } $listed->{mirrors}->@*), "also in the JSON document");
     pom_ok("mirror gc");
     ok(-d "$lbase/linkdir-mirror", "the collection put the link directory back");
 

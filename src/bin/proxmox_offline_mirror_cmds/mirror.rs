@@ -284,6 +284,7 @@ async fn list_snapshots(id: Option<String>, param: Value) -> Result<(), Error> {
     };
 
     let mut res = BTreeMap::new();
+    let mut failed = 0u64;
     for mirror_config in &mirrors {
         match mirror::list_snapshots(mirror_config) {
             Ok(list) => {
@@ -304,9 +305,12 @@ async fn list_snapshots(id: Option<String>, param: Value) -> Result<(), Error> {
                 res.insert(mirror_config.id.clone(), (list, names, latest));
             }
             // for an explicitly requested mirror a listing failure must fail the command, only
-            // the all-mirrors overview downgrades it to a warning to still show the others
+            // the all-mirrors overview goes on to still show the others, and fails at the end
             Err(err) if single => return Err(err),
-            Err(err) => eprintln!("Failed to list snapshots for {} - {err}", mirror_config.id),
+            Err(err) => {
+                failed += 1;
+                eprintln!("Failed to list snapshots for {} - {err}", mirror_config.id);
+            }
         }
     }
 
@@ -362,6 +366,13 @@ async fn list_snapshots(id: Option<String>, param: Value) -> Result<(), Error> {
         };
         format_and_print_result(&serde_json::to_value(&summary)?, &output_format);
     }
+
+    // Report first, fail afterwards, like the other all-mirrors commands: a scheduled run has to
+    // notice a mirror that is missing from the listing.
+    if failed > 0 {
+        bail!("failed to list the snapshots of {failed} mirror(s)");
+    }
+
     Ok(())
 }
 
