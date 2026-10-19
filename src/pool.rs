@@ -19,7 +19,7 @@ use walkdir::WalkDir;
 
 use crate::types::VerifyMode;
 
-use crate::types::Diff;
+use crate::types::{Diff, Snapshot};
 
 #[derive(Debug)]
 /// Pool consisting of two (possibly overlapping) directory trees:
@@ -488,7 +488,7 @@ impl PoolLockGuard<'_> {
 
         for link_entry in WalkDir::new(&self.pool.link_dir)
             .into_iter()
-            .filter_entry(not_removal_leftover)
+            .filter_entry(not_transient)
         {
             let link_entry = link_entry?;
             if link_entry.file_type().is_symlink() {
@@ -573,7 +573,11 @@ impl PoolLockGuard<'_> {
             };
 
             let rel_path = path.strip_prefix(&target.pool.link_dir)?;
-            if !self.pool.get_path(rel_path)?.exists() {
+            // a transient tree an earlier sync copied goes, even while the source still has it
+            let transient = rel_path.components().next().is_some_and(|first| {
+                transient_top_level_name(&first.as_os_str().to_string_lossy())
+            });
+            if transient || !self.pool.get_path(rel_path)?.exists() {
                 match target_inode_map.get(&meta.st_ino()) {
                     Some(_csum) => {
                         target.unlink_file(&path, true)?;
@@ -1131,7 +1135,7 @@ impl PoolLockGuard<'_> {
 
         WalkDir::new(&self.link_dir)
             .into_iter()
-            .filter_entry(not_removal_leftover)
+            .filter_entry(not_transient)
             .try_for_each(|entry| {
                 handle_entry(
                     entry,
@@ -1164,7 +1168,7 @@ impl PoolLockGuard<'_> {
         let mut file_list = Vec::new();
         WalkDir::new(&self.link_dir)
             .into_iter()
-            .filter_entry(not_removal_leftover)
+            .filter_entry(not_transient)
             .try_for_each(|entry| -> Result<(), Error> {
                 let entry = entry?;
                 if entry.file_type().is_symlink() {
@@ -1181,11 +1185,21 @@ impl PoolLockGuard<'_> {
     }
 }
 
-/// Whether a walk of a link directory enters `entry`. A hidden entry at the top is the leftover of
-/// a snapshot removal that could not delete all files, part of no snapshot any more, so it is
-/// neither synced to a medium nor listed there.
-fn not_removal_leftover(entry: &walkdir::DirEntry) -> bool {
-    entry.depth() != 1 || !entry.file_name().to_string_lossy().starts_with('.')
+/// Whether a walk of a link directory enters `entry`. Next to the snapshots, the top level holds
+/// a hidden leftover of a snapshot removal that could not delete all files, and the `.tmp` tree
+/// of a snapshot creation that is running or was interrupted. Neither is part of a snapshot, so a
+/// medium gets neither, and its diff and listing leave them out.
+fn not_transient(entry: &walkdir::DirEntry) -> bool {
+    entry.depth() != 1 || !transient_top_level_name(&entry.file_name().to_string_lossy())
+}
+
+/// Whether `name`, at the top of a link directory, belongs to one of the transient entries that
+/// [`not_transient`] leaves out.
+fn transient_top_level_name(name: &str) -> bool {
+    name.starts_with('.')
+        || name
+            .strip_suffix(".tmp")
+            .is_some_and(|snapshot| snapshot.parse::<Snapshot>().is_ok())
 }
 
 /// Verify `data` against every secure digest in `checksums`, not only the strongest one.

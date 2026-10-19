@@ -1950,9 +1950,18 @@ subtest "medium sync, status, diff and gc" => sub {
     $out = pom_ok("config media list");
     like($out, qr/test-medium/, "medium listed");
 
+    # The tree of an interrupted snapshot creation is part of no snapshot: a medium does not get
+    # it, and a diff does not miss it there. Its files are links into the pool, like a real one's.
+    my $stale = "$mirror_dir/2020-01-01T00:00:00Z.tmp";
+    my ($source_release) = sort glob("$mirror_dir/*Z/dists/testing/Release");
+    make_path("$stale/dists/testing");
+    link($source_release, "$stale/dists/testing/Release") or die "link: $!\n";
+
     pom_ok("medium sync test-medium");
     ok(-f "$medium_dir/.mirror-state", "medium statefile written");
     ok(-d "$medium_dir/test-mirror", "mirror dir synced to medium");
+    ok(!-e "$medium_dir/test-mirror/2020-01-01T00:00:00Z.tmp",
+        "the tree of an interrupted snapshot creation is not synced");
     my @medium_pools = glob("$medium_dir/.pool_*");
     ok(@medium_pools == 1, "medium has a pool for the mirror");
 
@@ -1975,8 +1984,15 @@ subtest "medium sync, status, diff and gc" => sub {
     $out = pom_ok("medium diff test-medium");
     like($out, qr/^\t1 file\(s\) missing on medium:/m, "diff detects file missing on medium");
 
+    # such a tree that an earlier sync copied goes, like a file that vanished from the source
+    my $copied_tree = "$medium_dir/test-mirror/2020-01-01T00:00:00Z.tmp";
+    my ($medium_inrelease) = sort glob("$medium_dir/test-mirror/*Z/dists/testing/InRelease");
+    make_path("$copied_tree/dists/testing");
+    link($medium_inrelease, "$copied_tree/dists/testing/InRelease") or die "link: $!\n";
     pom_ok("medium sync test-medium");
     ok(-s $victim, "re-sync restored the missing file");
+    ok(!-e $copied_tree, "and removed the copied tree of an interrupted creation");
+    File::Path::remove_tree($stale);
 
     # A damaged mirror file is caught while it is copied, unless the medium has verification
     # turned off, which copies it unchecked. Damaged in place and restored afterwards, as the
