@@ -65,7 +65,12 @@ jobs:
           fi
 
       - name: Run tests
-        run: make test
+        shell: bash
+        run: |
+          set -euxo pipefail
+          useradd --create-home --user-group ci
+          chown -R ci:ci "$GITHUB_WORKSPACE" "$CARGO_HOME" "$RUSTUP_HOME"
+          runuser -u ci -- env PATH="$PATH" CARGO_HOME="$CARGO_HOME" RUSTUP_HOME="$RUSTUP_HOME" make test
 
       - name: Build and package release binaries
         if: steps.version.outputs.release == 'true'
