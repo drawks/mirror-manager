@@ -177,7 +177,9 @@ jobs:
             perl python3 sq tar xz-utils
 
       - name: Run integration and regression tests
-        run: perl tests/regression-test.pl "$GITHUB_WORKSPACE/bin/proxmox-offline-mirror"
+        run: |
+          chmod +x bin/proxmox-offline-mirror
+          perl tests/regression-test.pl "$GITHUB_WORKSPACE/bin/proxmox-offline-mirror"
 
   stage-release:
     needs: [cargo-test-and-build, integration-test]
