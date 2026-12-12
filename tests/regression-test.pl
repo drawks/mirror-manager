@@ -523,6 +523,14 @@ subtest "RPM-MD repositories" => sub {
         }],
         "RPM package diff reports an EVR change",
     );
+    pom_ok("config mirror update --id rpm-test --repository-type apt --repository '$repo'");
+    pom_fails(
+        "mirror snapshot diff rpm-test '$rpm_snap1' '$rpm_snap2' --packages",
+        "RPM snapshots are rejected when the mirror is configured for APT",
+        qr/does not match configured repository type 'apt'/,
+    );
+    pom_ok("config mirror update --id rpm-test --repository-type rpm-md"
+        . " --repository '$rpm_repo'");
 
     pom_ok("config mirror add"
         . " --id rpm-unsigned-rejected"
@@ -769,6 +777,16 @@ subtest "snapshot diff" => sub {
 };
 
 subtest "snapshot diff --packages" => sub {
+    pom_ok("config mirror update --id test-mirror --repository-type rpm-md"
+        . " --repository '$rpm_repo'");
+    pom_fails(
+        "mirror snapshot diff test-mirror '$snap1' '$snap2' --packages",
+        "APT snapshots are rejected when the mirror is configured for RPM-MD",
+        qr/does not match configured repository type 'rpm-md'/,
+    );
+    pom_ok("config mirror update --id test-mirror --repository-type apt"
+        . " --repository '$repo'");
+
     # identical snapshots have identical package indices
     $out = pom_ok("mirror snapshot diff test-mirror '$snap1' '$snap2' --packages");
     like(

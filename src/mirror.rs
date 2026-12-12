@@ -2337,6 +2337,25 @@ fn collect_snapshot_packages(
     Ok(packages)
 }
 
+fn validate_snapshot_format(
+    snapshot: &Snapshot,
+    snapshot_dir: &Path,
+    repository_type: RepositoryType,
+) -> Result<(), Error> {
+    let has_apt_metadata = snapshot_dir.join("dists").is_dir();
+    let has_rpm_metadata = snapshot_dir.join("repodata/repomd.xml").is_file();
+    let matches = match repository_type {
+        RepositoryType::Apt => has_apt_metadata && !has_rpm_metadata,
+        RepositoryType::RpmMd => has_rpm_metadata && !has_apt_metadata,
+    };
+    if (has_apt_metadata || has_rpm_metadata) && !matches {
+        bail!(
+            "snapshot '{snapshot}' does not match configured repository type '{repository_type}'"
+        );
+    }
+    Ok(())
+}
+
 /// Diff two package -> version(s) maps into added/removed/changed lists, each sorted by name
 /// (inherited from the `BTreeMap` iteration order).
 fn diff_package_maps(
@@ -2398,6 +2417,7 @@ pub fn diff_snapshot_packages(
         if !dir.is_dir() {
             bail!("snapshot '{snap}' does not exist");
         }
+        validate_snapshot_format(snap, dir, config.repository_type)?;
     }
 
     let (old, new) = if config.repository_type == RepositoryType::RpmMd {
