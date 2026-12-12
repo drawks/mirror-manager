@@ -65,13 +65,13 @@ jobs:
           NETTLE_STATIC: 'yes'
           OPENSSL_STATIC: '1'
           PKG_CONFIG_ALL_STATIC: '1'
-          RUSTFLAGS: -C target-feature=+crt-static
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C target-feature=+crt-static
         run: |
           set -euxo pipefail
-          cargo build --release --bins
+          cargo build --target x86_64-unknown-linux-gnu --release --bins
           for binary in \
-            target/release/proxmox-offline-mirror \
-            target/release/proxmox-offline-mirror-helper
+            target/x86_64-unknown-linux-gnu/release/proxmox-offline-mirror \
+            target/x86_64-unknown-linux-gnu/release/proxmox-offline-mirror-helper
           do
             if readelf -l "$binary" | grep -q INTERP; then
               echo "$binary has a dynamic loader" >&2
@@ -88,8 +88,8 @@ jobs:
         with:
           name: tested-binaries
           path: |
-            target/release/proxmox-offline-mirror
-            target/release/proxmox-offline-mirror-helper
+            target/x86_64-unknown-linux-gnu/release/proxmox-offline-mirror
+            target/x86_64-unknown-linux-gnu/release/proxmox-offline-mirror-helper
           if-no-files-found: error
 
       - name: Package release binaries
@@ -100,7 +100,8 @@ jobs:
         run: |
           set -euxo pipefail
           mkdir -p dist/package
-          cp target/release/proxmox-offline-mirror target/release/proxmox-offline-mirror-helper dist/package/
+          cp target/x86_64-unknown-linux-gnu/release/proxmox-offline-mirror \
+            target/x86_64-unknown-linux-gnu/release/proxmox-offline-mirror-helper dist/package/
           {
             echo "Built for Linux x86_64 with static native and Rust libraries."
             echo "These binaries do not replace the Debian packages."
