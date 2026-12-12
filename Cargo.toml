@@ -17,12 +17,14 @@ globset = "0.4.15"
 hex = "0.4.3"
 nix = "0.29"
 openssl = "0.10"
+quick-xml = "0.36"
 regex = "1.11"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sequoia-openpgp = "2"
 walkdir = "2.5"
 xz2 = "0.1"
+zstd = "0.13"
 
 # the per-property alias of #[api] needs 1.6, proxmox-schema itself only requires 1.5
 proxmox-api-macro = "1.6"
@@ -30,7 +32,7 @@ proxmox-apt = "1.0"
 proxmox-apt-api-types = "3.0"
 proxmox-async = "0.5"
 proxmox-base64 = "1"
-proxmox-http = { version = "1", features = [ "client-sync", "client-trait" ]}
+proxmox-http = { version = "1.0.7", features = [ "client-sync", "client-trait" ]}
 proxmox-human-byte = "1"
 proxmox-router = { version = "3.2.9", features = [ "cli" ], default-features = false }
 proxmox-schema = { version = "5.3.0", features = [ "api-macro" ] }

@@ -3,6 +3,8 @@ Offline Media
 
 A medium stores mirrored repositories and subscription information for use by offline Proxmox
 systems. It can be an external storage device, such as a USB flash drive, or a local network share.
+The ``medium`` commands and interactive helper currently support APT mirrors only; RPM-MD snapshots
+must be transferred and served separately.
 
 Setting Up a Medium
 -------------------

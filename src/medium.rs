@@ -13,13 +13,24 @@ use proxmox_subscription::SubscriptionInfo;
 use proxmox_sys::fs::{CreateOptions, file_get_contents, replace_file};
 use proxmox_time::{epoch_i64, epoch_to_rfc3339_utc};
 
-use crate::config::{self, ConfigLockGuard, MediaConfig, MirrorConfig};
+use crate::config::{self, ConfigLockGuard, MediaConfig, MirrorConfig, RepositoryType};
 use crate::generate_repo_file_line;
 use crate::mirror::{LockedMirror, pool};
 use crate::pool::Pool;
 use crate::types::{Diff, SNAPSHOT_REGEX, Snapshot};
 
 pub const MIRROR_STATE_FILE: &str = ".mirror-state";
+
+/// Check whether a mirror can be used on offline media.
+pub fn validate_mirror(mirror: &MirrorConfig) -> Result<(), Error> {
+    if mirror.repository_type != RepositoryType::Apt {
+        bail!(
+            "Offline media support APT mirrors only; '{}' is RPM-MD",
+            mirror.id
+        );
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -317,6 +328,10 @@ pub fn sync(
 
     if mirrors.len() != medium.mirrors.len() {
         bail!("Number of mirrors in config and sync request don't match.");
+    }
+
+    for mirror in &mirrors {
+        validate_mirror(mirror)?;
     }
 
     let medium_base = Path::new(&medium.mountpoint);

@@ -112,6 +112,20 @@ sub add_package($name, $version) {
     );
 }
 
+sub add_rpm_package($name, $version) {
+    run_command(
+        [
+            'perl',
+            "$script_dir/setup-test-rpm-repo.pl",
+            "$testdir/fixture",
+            '--add-package',
+            $name,
+            $version,
+        ],
+        quiet => 1,
+    );
+}
+
 my $http_pid;
 
 sub stop_http_server () {
@@ -133,6 +147,7 @@ END {
 $SIG{INT} = $SIG{TERM} = sub { exit 1 };
 
 run_command(['perl', "$script_dir/setup-test-repo.pl", "$testdir/fixture"], quiet => 1);
+run_command(['perl', "$script_dir/setup-test-rpm-repo.pl", "$testdir/fixture"], quiet => 1);
 
 my $http_log = "$testdir/http-server.log";
 
@@ -173,6 +188,7 @@ my $config = "$testdir/pom.cfg";
 my $base = "$testdir/mirror-data";
 my $key = "$testdir/fixture/keys/test-key.pub";
 my $repo = "deb http://127.0.0.1:$port testing main";
+my $rpm_repo = "http://127.0.0.1:$port/rpm";
 my $mirror_dir = "$base/test-mirror";
 
 $ENV{PROXMOX_OFFLINE_MIRROR_CONFIG} = $config;
@@ -341,6 +357,244 @@ subtest "signature verification rejects wrong key" => sub {
     like($out, qr/^Success$/m, "a keyring with the signing key verifies");
     unlike($out, qr/Missing key|errors:/, "without reporting the keys that did not sign");
     pom_ok("config mirror remove --id keyring-mirror --remove-data true");
+};
+
+subtest "RPM-MD repositories" => sub {
+    my $rpm_key = "$testdir/fixture/keys/test-key.pub";
+    my $rpm_base = "$testdir/rpm-mirror-data";
+    my $rpm_dir = "$rpm_base/rpm-test";
+
+    pom_fails(
+        "config mirror add"
+            . " --id rpm-missing-key"
+            . " --repository-type rpm-md"
+            . " --repository '$rpm_repo'"
+            . " --architectures x86_64"
+            . " --base-dir '$rpm_base'"
+            . " --verify-mode full"
+            . " --sync false",
+        "signed RPM-MD mirrors require a key or explicit unsigned opt-in",
+        qr/require 'key-path'/,
+    );
+
+    pom_ok("config mirror add"
+        . " --id rpm-test"
+        . " --repository-type rpm-md"
+        . " --repository '$rpm_repo'"
+        . " --key-path '$rpm_key'"
+        . " --architectures x86_64"
+        . " --base-dir '$rpm_base'"
+        . " --verify-mode full"
+        . " --sync false");
+
+    my $medium_dir = "$testdir/rpm-medium";
+    mkdir($medium_dir) or die "mkdir $medium_dir: $!\n";
+    my $apt_only = qr/Offline media support APT mirrors only.*rpm-test/;
+    pom_fails(
+        "config media add --id rpm-medium --mirrors test-mirror --mirrors rpm-test"
+            . " --mountpoint '$medium_dir' --sync false --verify-mode size",
+        "a medium cannot be created with an RPM mirror",
+        $apt_only,
+    );
+    pom_ok("config media add --id rpm-medium --mirrors test-mirror"
+        . " --mountpoint '$medium_dir' --sync false --verify-mode size");
+    pom_fails(
+        "config media update --id rpm-medium --mirrors test-mirror --mirrors rpm-test",
+        "a medium cannot be updated with an RPM mirror",
+        $apt_only,
+    );
+    unlike(pom_ok("config media show --id rpm-medium"), qr/rpm-test/, "failed update is not saved");
+
+    pom_ok("config mirror add --id medium-transition --repository '$repo' --key-path '$key'"
+        . " --architectures amd64 --base-dir '$rpm_base' --sync false --verify-mode size");
+    pom_ok("config media update --id rpm-medium --mirrors test-mirror --mirrors medium-transition");
+    pom_ok("config mirror update --id medium-transition --repository-type rpm-md"
+        . " --repository '$rpm_repo'");
+    pom_fails(
+        "medium sync rpm-medium",
+        "sync rejects a mirror changed to RPM after medium configuration",
+        qr/Offline media support APT mirrors only.*medium-transition/,
+    );
+    ok(!-e "$medium_dir/.mirror-state", "rejected sync does not write medium state");
+    ok(!-e "$medium_dir/test-mirror", "rejected sync does not copy earlier APT mirrors");
+    pom_ok("config media update --id rpm-medium --mirrors test-mirror");
+    pom_ok("config media remove --id rpm-medium --remove-data true");
+    pom_ok("config mirror remove --id medium-transition --remove-data true");
+
+    $out = pom_ok("mirror snapshot create rpm-test --max-downloads 4");
+    like($out, qr/Verified repomd\.xml signature/, "signed repomd metadata verified");
+    like($out, qr/Downloading 2 RPM package\(s\)/, "selected x86_64 and noarch payloads");
+    my ($rpm_snap1) = pom_ok("mirror snapshot list rpm-test") =~ /^- (\S+)/m;
+    like($rpm_snap1 // '', qr/T/, "RPM-MD snapshot created");
+    ok(-f "$rpm_dir/$rpm_snap1/repodata/repomd.xml", "repomd.xml is snapshotted");
+    ok(-f "$rpm_dir/$rpm_snap1/repodata/repomd.xml.asc", "signature is snapshotted");
+    ok(-f "$rpm_dir/$rpm_snap1/Packages/demo-1.0-1.x86_64.rpm", "selected RPM is snapshotted");
+    ok(-f "$rpm_dir/$rpm_snap1/Packages/common-1.0-1.noarch.rpm", "noarch RPM is snapshotted");
+    ok(
+        !-e "$rpm_dir/$rpm_snap1/Packages/foreign-1.0-1.aarch64.rpm",
+        "unconfigured architecture is excluded",
+    );
+
+    # Stall the second download so the first must already be linked before the run finishes.
+    my $interrupt_base = "$testdir/rpm-interrupt-data";
+    my $interrupt_dir = "$interrupt_base/rpm-interrupt";
+    my $blocked = "$testdir/fixture/repo/rpm/Packages/demo-1.0-1.x86_64.rpm";
+    rename($blocked, "$blocked.saved") or die "rename: $!\n";
+    POSIX::mkfifo($blocked, 0644) or die "mkfifo: $!\n";
+    pom_ok("config mirror add"
+        . " --id rpm-interrupt"
+        . " --repository-type rpm-md"
+        . " --repository '$rpm_repo'"
+        . " --key-path '$rpm_key'"
+        . " --architectures x86_64"
+        . " --base-dir '$interrupt_base'"
+        . " --verify-mode full"
+        . " --sync false");
+    my $creator = fork();
+    die "fork: $!\n" unless defined $creator;
+    if ($creator == 0) {
+        open(STDOUT, '>', "$testdir/rpm-interrupt.log") or POSIX::_exit(1);
+        open(STDERR, '>&', \*STDOUT) or POSIX::_exit(1);
+        exec($pom_bin, 'mirror', 'snapshot', 'create', 'rpm-interrupt', '--max-downloads', '1')
+            or POSIX::_exit(127);
+    }
+    my @partial;
+    for (1 .. 250) {
+        @partial = glob("$interrupt_dir/*.tmp/Packages/common-1.0-1.noarch.rpm");
+        last if @partial;
+        Time::HiRes::sleep(0.02);
+    }
+    ok(@partial == 1, "completed RPM is linked while a later download is pending");
+    my $partial_inode = @partial ? (stat($partial[0]))[1] : undef;
+    Time::HiRes::sleep(0.3);
+    kill('KILL', $creator);
+    waitpid($creator, 0);
+    my $released = 0;
+    for (1 .. 250) {
+        if (sysopen(my $fh, $blocked, POSIX::O_WRONLY | POSIX::O_NONBLOCK)) {
+            close($fh);
+            $released = 1;
+            last;
+        }
+        last if $! != POSIX::ENXIO;
+        Time::HiRes::sleep(0.02);
+    }
+    ok($released, "the later RPM request was stalled");
+    unlink($blocked) or die "unlink: $!\n";
+    rename("$blocked.saved", $blocked) or die "rename: $!\n";
+    $out = pom_ok("mirror snapshot create rpm-interrupt --max-downloads 1");
+    like($out, qr/Downloading 1 RPM package\(s\)/, "retry downloads only the missing RPM");
+    my ($resumed) = pom_ok("mirror snapshot list rpm-interrupt") =~ /^- (\S+)/m;
+    my $resumed_inode = (stat("$interrupt_dir/$resumed/Packages/common-1.0-1.noarch.rpm"))[1];
+    ok($partial_inode && $resumed_inode && $partial_inode == $resumed_inode,
+        "retry reuses the RPM linked before interruption");
+    pom_ok("config mirror remove --id rpm-interrupt --remove-data true");
+
+    my $common_inode = (stat("$rpm_dir/$rpm_snap1/Packages/common-1.0-1.noarch.rpm"))[1];
+    add_rpm_package('demo', '1.1-1');
+    add_rpm_package('brand', '1.0-1');
+    advance_time();
+    $out = pom_ok("mirror snapshot create rpm-test --dry-run");
+    like($out, qr/\(dry-run\) GET missing/, "dry run reports uncached RPM packages");
+    advance_time();
+    pom_ok("mirror snapshot create rpm-test");
+    my @rpm_snaps = pom_ok("mirror snapshot list rpm-test") =~ /^- (\S+)/mg;
+    my $rpm_snap2 = $rpm_snaps[-1];
+    ok(
+        (stat("$rpm_dir/$rpm_snap2/Packages/common-1.0-1.noarch.rpm"))[1] == $common_inode,
+        "unchanged noarch RPM is reused from the pool",
+    );
+
+    my $diff = pom_json("mirror snapshot diff rpm-test '$rpm_snap1' '$rpm_snap2' --packages");
+    is_deeply(
+        $diff->{binary}->{added},
+        [{
+            name => 'brand:x86_64',
+            'old-versions' => [],
+            'new-versions' => ['1.0-1'],
+        }],
+        "RPM package diff reports a newly added package",
+    );
+    is_deeply(
+        $diff->{binary}->{changed},
+        [{
+            name => 'demo:x86_64',
+            'old-versions' => ['1.0-1'],
+            'new-versions' => ['1.0-1', '1.1-1'],
+        }],
+        "RPM package diff reports an EVR change",
+    );
+    pom_ok("config mirror update --id rpm-test --repository-type apt --repository '$repo'");
+    pom_fails(
+        "mirror snapshot diff rpm-test '$rpm_snap1' '$rpm_snap2' --packages",
+        "RPM snapshots are rejected when the mirror is configured for APT",
+        qr/does not match configured repository type 'apt'/,
+    );
+    pom_ok("config mirror update --id rpm-test --repository-type rpm-md"
+        . " --repository '$rpm_repo'");
+
+    pom_ok("config mirror add"
+        . " --id rpm-unsigned-rejected"
+        . " --repository-type rpm-md"
+        . " --repository 'http://127.0.0.1:$port/rpm-unsigned'"
+        . " --key-path '$rpm_key'"
+        . " --architectures x86_64"
+        . " --base-dir '$rpm_base'"
+        . " --verify-mode full"
+        . " --sync false");
+    pom_fails(
+        "mirror snapshot create rpm-unsigned-rejected",
+        "unsigned RPM-MD metadata is rejected by default",
+        qr/has no repomd\.xml\.asc signature/,
+    );
+    pom_ok("config mirror remove --id rpm-unsigned-rejected --remove-data true");
+
+    pom_ok("config mirror add"
+        . " --id rpm-unsigned"
+        . " --repository-type rpm-md"
+        . " --repository 'http://127.0.0.1:$port/rpm-unsigned'"
+        . " --architectures x86_64"
+        . " --base-dir '$rpm_base'"
+        . " --allow-unsigned-metadata true"
+        . " --verify-mode full"
+        . " --sync false");
+    $out = pom_ok("mirror snapshot create rpm-unsigned --dry-run");
+    like($out, qr/accepting unsigned RPM-MD metadata/, "unsigned metadata requires and honors opt-in");
+    pom_ok("config mirror remove --id rpm-unsigned --remove-data true");
+
+    pom_ok("config mirror add"
+        . " --id rpm-wrong-key"
+        . " --repository-type rpm-md"
+        . " --repository '$rpm_repo'"
+        . " --key-path '$testdir/fixture/keys/test-wrong-key.pub'"
+        . " --architectures x86_64"
+        . " --base-dir '$rpm_base'"
+        . " --verify-mode full"
+        . " --sync false");
+    pom_fails(
+        "mirror snapshot create rpm-wrong-key",
+        "invalid RPM-MD signatures fail",
+        qr/No valid signature found/,
+    );
+    pom_ok("config mirror remove --id rpm-wrong-key --remove-data true");
+
+    pom_ok("config mirror add"
+        . " --id rpm-bad-package"
+        . " --repository-type rpm-md"
+        . " --repository 'http://127.0.0.1:$port/rpm-bad-package'"
+        . " --key-path '$rpm_key'"
+        . " --architectures x86_64"
+        . " --base-dir '$testdir/rpm-bad-package-data'"
+        . " --verify-mode full"
+        . " --sync false");
+    pom_fails(
+        "mirror snapshot create rpm-bad-package",
+        "RPM payload checksum mismatches fail",
+        qr/SHA256 mismatch/,
+    );
+    pom_ok("config mirror remove --id rpm-bad-package --remove-data true");
+
+    pom_ok("config mirror remove --id rpm-test --remove-data true");
 };
 
 subtest "snapshot creation" => sub {
@@ -524,6 +778,16 @@ subtest "snapshot diff" => sub {
 };
 
 subtest "snapshot diff --packages" => sub {
+    pom_ok("config mirror update --id test-mirror --repository-type rpm-md"
+        . " --repository '$rpm_repo'");
+    pom_fails(
+        "mirror snapshot diff test-mirror '$snap1' '$snap2' --packages",
+        "APT snapshots are rejected when the mirror is configured for RPM-MD",
+        qr/does not match configured repository type 'rpm-md'/,
+    );
+    pom_ok("config mirror update --id test-mirror --repository-type apt"
+        . " --repository '$repo'");
+
     # identical snapshots have identical package indices
     $out = pom_ok("mirror snapshot diff test-mirror '$snap1' '$snap2' --packages");
     like(

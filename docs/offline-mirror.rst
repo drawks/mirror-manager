@@ -1,10 +1,9 @@
 Offline Repository Mirrors
 ==========================
 
-Offline repository mirrors are pointing to APT repositories, for example from Proxmox VE, Proxmox
-Backup Server or Debian. After the initial setup, you can mirror all the available packages locally.
-They are organized by creating point-in-time snapshots of the repositories. Those snapshots can then
-be exported to a configured medium.
+Offline repository mirrors can point to APT repositories, including Proxmox VE, Proxmox Backup
+Server and Debian, or to RPM-MD repositories used by DNF/YUM. They are organized by creating
+point-in-time snapshots of the repositories.
 
 Setting Up a Mirror
 -------------------
@@ -43,6 +42,57 @@ following command can be used:
 .. note:: The `all` architecture is meant for architecture independent packages, not for all
    possible architectures. It is almost always sensible to add it in addition to the host-specific
    architecture.
+
+RPM-MD Repositories
+^^^^^^^^^^^^^^^^^^^
+
+RPM-MD repositories use a fixed base URL in ``repository`` and select the format with
+``repository-type``. Unlike APT, RPM architecture names are used directly. Architecture-independent
+``noarch`` packages are included automatically for every configured architecture. For example:
+
+.. code-block:: console
+
+  proxmox-offline-mirror config mirror add \
+   --id rocky9-baseos \
+   --repository-type rpm-md \
+   --repository 'https://mirror.example.invalid/rocky/9/BaseOS/x86_64/os/' \
+   --architectures x86_64 \
+   --key-path /etc/pki/rpm-gpg/RPM-GPG-KEY-example \
+   --sync true \
+   --verify-mode size \
+   --base-dir /path/to/mirror/base-dir
+
+The base URL must identify a single RPM-MD repository root; the tool fetches
+``repodata/repomd.xml`` from it. ``mirrorlist``/``metalink`` discovery, DNF variables such as
+``$releasever`` and ``$basearch``, YUM v1 metadata, and zchunk-compressed primary metadata are not
+supported. Primary metadata compressed with gzip, xz, bzip2, or zstd is supported. RPM-MD
+``skip-packages`` filters are supported; ``skip-sections`` is APT-specific and is rejected for RPM-MD
+mirrors.
+
+The tool verifies a published ``repomd.xml.asc`` signature against ``key-path``. A missing
+signature is rejected by default. To trust an unsigned repository by another means, explicitly set
+``--allow-unsigned-metadata true``; a present but invalid signature is always rejected. Metadata and
+RPM payload checksums are still validated, but checksums from unsigned metadata do not establish its
+authenticity. The tool does not verify RPM package signatures itself; DNF/YUM can do that on the
+client when its package-signature key is installed.
+
+The ``medium`` subcommand, offline-media state, and interactive helper remain APT-only. To consume
+an RPM-MD snapshot, make its directory available directly or serve it separately, then configure a
+DNF/YUM repository manually. For example, with a snapshot at
+``/srv/mirrors/rocky9-baseos/<snapshot>``:
+
+.. code-block:: ini
+
+  [rocky9-baseos]
+  name=Rocky 9 BaseOS snapshot
+  baseurl=file:///srv/mirrors/rocky9-baseos/<snapshot>/
+  enabled=1
+  gpgcheck=1
+  repo_gpgcheck=1
+  gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-example
+
+Set ``repo_gpgcheck=0`` only when using an unsigned-metadata repository, and keep ``gpgcheck=1``
+when the RPM packages themselves are signed and the package-signing key is installed on the client.
 
 Syncing a Mirror
 ----------------

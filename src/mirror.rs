@@ -16,7 +16,7 @@ use proxmox_human_byte::HumanByte;
 use proxmox_schema::{ApiType, Schema};
 use proxmox_sys::fs::{create_path, file_get_contents};
 
-use crate::config::{MirrorConfig, SkipConfig, SubscriptionKey, WeakCryptoConfig};
+use crate::config::{MirrorConfig, RepositoryType, SkipConfig, SubscriptionKey, WeakCryptoConfig};
 use crate::helpers::http;
 use crate::pool::{
     Pool, PoolLockGuard, VerifiedFile, verify_all_checksums, verify_reader_checksums,
@@ -36,6 +36,8 @@ use proxmox_apt::deb822::{
 use proxmox_apt_api_types::{APTRepository, APTRepositoryPackageType};
 
 use crate::helpers;
+
+mod rpm;
 
 pub(crate) fn mirror_dir(config: &MirrorConfig) -> PathBuf {
     PathBuf::from(&config.base_dir).join(&config.id)
@@ -316,9 +318,16 @@ impl TryInto<ParsedMirrorConfig> for MirrorConfig {
         let pool = pool(&self)?;
         let download_dir = mirror_dir(&self).join(DOWNLOAD_DIR);
 
+        if self.repository_type != RepositoryType::Apt {
+            bail!("APT repository configuration required for this operation");
+        }
         let repository = convert_repo_line(self.repository.clone())?;
 
-        let key = file_get_contents(Path::new(&self.key_path))?;
+        let key_path = self
+            .key_path
+            .as_deref()
+            .ok_or_else(|| format_err!("APT mirrors require 'key-path'"))?;
+        let key = file_get_contents(Path::new(key_path))?;
 
         let weak_crypto = match self.weak_crypto {
             Some(property_string) => {
@@ -843,11 +852,22 @@ fn fetch_plain_file(
 
 /// Initialize a new mirror (by creating the corresponding pool).
 pub fn init(config: &MirrorConfig) -> Result<(), Error> {
+    validate_config(config)?;
     let pool_dir = PathBuf::from(&config.base_dir).join(".pool");
 
     let dir = mirror_dir(config);
 
     Pool::create(&dir, &pool_dir)?;
+    Ok(())
+}
+
+/// Validate fields whose interpretation depends on the configured repository format.
+pub fn validate_config(config: &MirrorConfig) -> Result<(), Error> {
+    if config.repository_type == RepositoryType::RpmMd {
+        rpm::validate_config(config)?;
+    } else if config.key_path.is_none() {
+        bail!("APT mirrors require 'key-path'");
+    }
     Ok(())
 }
 
@@ -1653,12 +1673,11 @@ pub fn create_snapshot(
     if !dry_run {
         restore_link_dir(config)?;
     }
-    let mut config: ParsedMirrorConfig = config.clone().try_into()?;
-    config.auth = auth;
-    config.max_downloads = max_downloads;
+    let download_dir = mirror_dir(config).join(DOWNLOAD_DIR);
     if !dry_run {
-        prepare_download_dir(&config.download_dir)?;
+        prepare_download_dir(&download_dir)?;
     }
+    let pool = pool(config)?;
 
     let prefix = format!("{snapshot}.tmp");
     let prefix = Path::new(&prefix);
@@ -1671,265 +1690,280 @@ pub fn create_snapshot(
         total: Progress::new(),
     };
 
-    let parse_release = |res: FetchResult, name: &str| -> Result<ReleaseFile, Error> {
-        println!("Parsing {name}..");
-        let parsed: ReleaseFile = res.data[..].try_into()?;
-        println!(
-            "'{name}' file has {} referenced files..",
-            parsed.files.len()
-        );
-        Ok(parsed)
-    };
+    if config.repository_type == RepositoryType::RpmMd {
+        rpm::create_snapshot(
+            config,
+            prefix,
+            dry_run,
+            auth.as_deref(),
+            max_downloads,
+            &mut progress,
+        )?;
+    } else {
+        let mut config: ParsedMirrorConfig = config.clone().try_into()?;
+        config.auth = auth;
+        config.max_downloads = max_downloads;
 
-    // we want both on-disk for compat reasons, if both are available
-    let release = fetch_release(&config, prefix, true, dry_run)?
-        .map(|res| {
-            progress.total.update(&res);
-            parse_release(res, "Release")
-        })
-        .transpose()?;
-
-    let in_release = fetch_release(&config, prefix, false, dry_run)?
-        .map(|res| {
-            progress.total.update(&res);
-            parse_release(res, "InRelease")
-        })
-        .transpose()?;
-
-    // at least one must be available to proceed
-    let release = release
-        .or(in_release)
-        .ok_or_else(|| format_err!("Neither Release(.gpg) nor InRelease available!"))?;
-
-    let mut per_component = HashMap::new();
-    let mut others = Vec::new();
-    let binary = &config
-        .repository
-        .types
-        .contains(&APTRepositoryPackageType::Deb);
-    let source = &config
-        .repository
-        .types
-        .contains(&APTRepositoryPackageType::DebSrc);
-
-    for (basename, references) in &release.files {
-        let reference = references.first();
-        let reference = if let Some(reference) = reference {
-            reference.clone()
-        } else {
-            continue;
+        let parse_release = |res: FetchResult, name: &str| -> Result<ReleaseFile, Error> {
+            println!("Parsing {name}..");
+            let parsed: ReleaseFile = res.data[..].try_into()?;
+            println!(
+                "'{name}' file has {} referenced files..",
+                parsed.files.len()
+            );
+            Ok(parsed)
         };
-        let skip_components = !&config.repository.components.contains(&reference.component);
 
-        let skip = skip_components
-            || match &reference.file_type {
-                FileReferenceType::Ignored => true,
-                FileReferenceType::PDiff => true, // would require fetching the patches as well
-                FileReferenceType::Sources(_) => !source,
-                _ => {
-                    if let Some(arch) = reference.file_type.architecture() {
-                        !binary || !config.architectures.contains(arch)
-                    } else {
-                        false
-                    }
-                }
+        // we want both on-disk for compat reasons, if both are available
+        let release = fetch_release(&config, prefix, true, dry_run)?
+            .map(|res| {
+                progress.total.update(&res);
+                parse_release(res, "Release")
+            })
+            .transpose()?;
+
+        let in_release = fetch_release(&config, prefix, false, dry_run)?
+            .map(|res| {
+                progress.total.update(&res);
+                parse_release(res, "InRelease")
+            })
+            .transpose()?;
+
+        // at least one must be available to proceed
+        let release = release
+            .or(in_release)
+            .ok_or_else(|| format_err!("Neither Release(.gpg) nor InRelease available!"))?;
+
+        let mut per_component = HashMap::new();
+        let mut others = Vec::new();
+        let binary = &config
+            .repository
+            .types
+            .contains(&APTRepositoryPackageType::Deb);
+        let source = &config
+            .repository
+            .types
+            .contains(&APTRepositoryPackageType::DebSrc);
+
+        for (basename, references) in &release.files {
+            let reference = references.first();
+            let reference = if let Some(reference) = reference {
+                reference.clone()
+            } else {
+                continue;
             };
-        if skip {
-            println!("Skipping {}", reference.path);
-            others.push(reference);
-        } else {
-            let list = per_component
-                .entry(reference.component)
-                .or_insert_with(Vec::new);
-            list.push(basename);
-        }
-    }
-    println!();
+            let skip_components = !&config.repository.components.contains(&reference.component);
 
-    let mut indices_size = 0_usize;
-    let mut total_count = 0;
-
-    for (component, references) in &per_component {
-        println!("Component '{component}'");
-
-        let mut component_indices_size = 0;
-
-        for basename in references {
-            for reference in release.files.get(*basename).unwrap() {
-                println!("\t{:?}: {:?}", reference.path, reference.file_type);
-                component_indices_size += reference.size;
+            let skip = skip_components
+                || match &reference.file_type {
+                    FileReferenceType::Ignored => true,
+                    FileReferenceType::PDiff => true, // would require fetching the patches as well
+                    FileReferenceType::Sources(_) => !source,
+                    _ => {
+                        if let Some(arch) = reference.file_type.architecture() {
+                            !binary || !config.architectures.contains(arch)
+                        } else {
+                            false
+                        }
+                    }
+                };
+            if skip {
+                println!("Skipping {}", reference.path);
+                others.push(reference);
+            } else {
+                let list = per_component
+                    .entry(reference.component)
+                    .or_insert_with(Vec::new);
+                list.push(basename);
             }
         }
-        indices_size += component_indices_size;
+        println!();
 
-        let component_count = references.len();
-        total_count += component_count;
+        let mut indices_size = 0_usize;
+        let mut total_count = 0;
 
-        println!("Component references count: {component_count}");
-        println!(
-            "Component indices size: {}",
-            HumanByte::from(component_indices_size)
-        );
-        if references.is_empty() {
-            println!("\tNo references found..");
-        }
-    }
-    println!("Total indices count: {total_count}");
-    println!("Total indices size: {}", HumanByte::from(indices_size));
+        for (component, references) in &per_component {
+            println!("Component '{component}'");
 
-    if !others.is_empty() {
-        println!("Skipped {} references", others.len());
-    }
-    println!();
+            let mut component_indices_size = 0;
 
-    let mut packages_size = 0_usize;
-    #[allow(clippy::type_complexity)]
-    let mut per_component_indices: HashMap<
-        String,
-        (
-            HashMap<&String, PackagesFile>,
-            HashMap<&String, SourcesFile>,
-        ),
-    > = HashMap::new();
-
-    let mut failed_references = Vec::new();
-    for (component, references) in per_component {
-        println!("\nFetching indices for component '{component}'");
-        let mut component_deb_size = 0;
-        let mut component_dsc_size = 0;
-
-        let mut fetch_progress = Progress::new();
-
-        let (packages_indices, source_packages_indices) =
-            per_component_indices.entry(component.clone()).or_default();
-
-        for basename in references {
-            println!("\tFetching '{basename}'..");
-            let files = release.files.get(basename).unwrap();
-            let uncompressed_ref = files.iter().find(|reference| reference.path == *basename);
-
-            let mut package_index_data = None;
-
-            for reference in files {
-                // if both compressed and uncompressed are referenced, the uncompressed file may
-                // not exist on the server
-                if Some(reference) == uncompressed_ref && files.len() > 1 {
-                    continue;
+            for basename in references {
+                for reference in release.files.get(*basename).unwrap() {
+                    println!("\t{:?}: {:?}", reference.path, reference.file_type);
+                    component_indices_size += reference.size;
                 }
+            }
+            indices_size += component_indices_size;
 
-                // this will ensure the uncompressed file will be written locally
-                let res = match fetch_index_file(
-                    &config,
-                    prefix,
-                    reference,
-                    uncompressed_ref,
-                    release.aquire_by_hash,
-                    dry_run,
-                ) {
-                    Ok(res) => res,
-                    Err(err) if !reference.file_type.is_package_index() => {
-                        let msg = format!(
-                            "Failed to fetch '{:?}' type reference '{}', skipping - {err}",
-                            reference.file_type, reference.path
-                        );
-                        eprintln!("{msg}");
-                        progress.warnings.push(msg);
-                        failed_references.push(reference);
+            let component_count = references.len();
+            total_count += component_count;
+
+            println!("Component references count: {component_count}");
+            println!(
+                "Component indices size: {}",
+                HumanByte::from(component_indices_size)
+            );
+            if references.is_empty() {
+                println!("\tNo references found..");
+            }
+        }
+        println!("Total indices count: {total_count}");
+        println!("Total indices size: {}", HumanByte::from(indices_size));
+
+        if !others.is_empty() {
+            println!("Skipped {} references", others.len());
+        }
+        println!();
+
+        let mut packages_size = 0_usize;
+        #[allow(clippy::type_complexity)]
+        let mut per_component_indices: HashMap<
+            String,
+            (
+                HashMap<&String, PackagesFile>,
+                HashMap<&String, SourcesFile>,
+            ),
+        > = HashMap::new();
+
+        let mut failed_references = Vec::new();
+        for (component, references) in per_component {
+            println!("\nFetching indices for component '{component}'");
+            let mut component_deb_size = 0;
+            let mut component_dsc_size = 0;
+
+            let mut fetch_progress = Progress::new();
+
+            let (packages_indices, source_packages_indices) =
+                per_component_indices.entry(component.clone()).or_default();
+
+            for basename in references {
+                println!("\tFetching '{basename}'..");
+                let files = release.files.get(basename).unwrap();
+                let uncompressed_ref = files.iter().find(|reference| reference.path == *basename);
+
+                let mut package_index_data = None;
+
+                for reference in files {
+                    // if both compressed and uncompressed are referenced, the uncompressed file may
+                    // not exist on the server
+                    if Some(reference) == uncompressed_ref && files.len() > 1 {
                         continue;
                     }
-                    Err(err) => return Err(err),
-                };
-                fetch_progress.update(&res);
 
-                if package_index_data.is_none() && reference.file_type.is_package_index() {
-                    package_index_data = Some((&reference.file_type, res.data()));
-                }
-            }
-            if let Some((reference_type, data)) = package_index_data {
-                match reference_type {
-                    FileReferenceType::Packages(_, _) => {
-                        let packages: PackagesFile = data[..].try_into()?;
-                        let size: usize = packages.files.iter().map(|p| p.size).sum();
-                        println!(
-                            "\t{} packages totalling {}",
-                            packages.files.len(),
-                            HumanByte::from(size)
-                        );
-                        component_deb_size += size;
+                    // this will ensure the uncompressed file will be written locally
+                    let res = match fetch_index_file(
+                        &config,
+                        prefix,
+                        reference,
+                        uncompressed_ref,
+                        release.aquire_by_hash,
+                        dry_run,
+                    ) {
+                        Ok(res) => res,
+                        Err(err) if !reference.file_type.is_package_index() => {
+                            let msg = format!(
+                                "Failed to fetch '{:?}' type reference '{}', skipping - {err}",
+                                reference.file_type, reference.path
+                            );
+                            eprintln!("{msg}");
+                            progress.warnings.push(msg);
+                            failed_references.push(reference);
+                            continue;
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    fetch_progress.update(&res);
 
-                        packages_indices.entry(basename).or_insert(packages);
-                    }
-                    FileReferenceType::Sources(_) => {
-                        let source_packages: SourcesFile = data[..].try_into()?;
-                        let size: usize = source_packages
-                            .source_packages
-                            .iter()
-                            .map(|s| s.size())
-                            .sum();
-                        println!(
-                            "\t{} source packages totalling {}",
-                            source_packages.source_packages.len(),
-                            HumanByte::from(size),
-                        );
-                        component_dsc_size += size;
-                        source_packages_indices
-                            .entry(basename)
-                            .or_insert(source_packages);
-                    }
-                    unknown => {
-                        eprintln!("Unknown package index '{unknown:?}', skipping processing..")
+                    if package_index_data.is_none() && reference.file_type.is_package_index() {
+                        package_index_data = Some((&reference.file_type, res.data()));
                     }
                 }
+                if let Some((reference_type, data)) = package_index_data {
+                    match reference_type {
+                        FileReferenceType::Packages(_, _) => {
+                            let packages: PackagesFile = data[..].try_into()?;
+                            let size: usize = packages.files.iter().map(|p| p.size).sum();
+                            println!(
+                                "\t{} packages totalling {}",
+                                packages.files.len(),
+                                HumanByte::from(size)
+                            );
+                            component_deb_size += size;
+
+                            packages_indices.entry(basename).or_insert(packages);
+                        }
+                        FileReferenceType::Sources(_) => {
+                            let source_packages: SourcesFile = data[..].try_into()?;
+                            let size: usize = source_packages
+                                .source_packages
+                                .iter()
+                                .map(|s| s.size())
+                                .sum();
+                            println!(
+                                "\t{} source packages totalling {}",
+                                source_packages.source_packages.len(),
+                                HumanByte::from(size),
+                            );
+                            component_dsc_size += size;
+                            source_packages_indices
+                                .entry(basename)
+                                .or_insert(source_packages);
+                        }
+                        unknown => {
+                            eprintln!("Unknown package index '{unknown:?}', skipping processing..")
+                        }
+                    }
+                }
+                println!("Progress: {fetch_progress}");
             }
-            println!("Progress: {fetch_progress}");
+
+            println!(
+                "Total deb size for component: {}",
+                HumanByte::from(component_deb_size)
+            );
+            packages_size += component_deb_size;
+
+            println!(
+                "Total dsc size for component: {}",
+                HumanByte::from(component_dsc_size)
+            );
+            packages_size += component_dsc_size;
+
+            progress.total += fetch_progress;
+        }
+        println!("Total deb size: {}", HumanByte::from(packages_size));
+        if !failed_references.is_empty() {
+            eprintln!("Failed to download non-package-index references:");
+            for reference in failed_references {
+                eprintln!("\t{}", reference.path);
+            }
         }
 
-        println!(
-            "Total deb size for component: {}",
-            HumanByte::from(component_deb_size)
-        );
-        packages_size += component_deb_size;
+        for (component, (packages_indices, source_packages_indices)) in per_component_indices {
+            println!("\nFetching {component} packages..");
+            fetch_binary_packages(
+                &config,
+                &component,
+                packages_indices,
+                dry_run,
+                prefix,
+                &mut progress,
+            )?;
 
-        println!(
-            "Total dsc size for component: {}",
-            HumanByte::from(component_dsc_size)
-        );
-        packages_size += component_dsc_size;
-
-        progress.total += fetch_progress;
-    }
-    println!("Total deb size: {}", HumanByte::from(packages_size));
-    if !failed_references.is_empty() {
-        eprintln!("Failed to download non-package-index references:");
-        for reference in failed_references {
-            eprintln!("\t{}", reference.path);
+            fetch_source_packages(
+                &config,
+                &component,
+                source_packages_indices,
+                dry_run,
+                prefix,
+                &mut progress,
+            )?;
         }
-    }
-
-    for (component, (packages_indices, source_packages_indices)) in per_component_indices {
-        println!("\nFetching {component} packages..");
-        fetch_binary_packages(
-            &config,
-            &component,
-            packages_indices,
-            dry_run,
-            prefix,
-            &mut progress,
-        )?;
-
-        fetch_source_packages(
-            &config,
-            &component,
-            source_packages_indices,
-            dry_run,
-            prefix,
-            &mut progress,
-        )?;
     }
 
     if dry_run {
         println!(
-            "\nDry-run Stats (indices, downloaded but not persisted):\n{}",
+            "\nDry-run Stats (metadata fetched, not persisted):\n{}",
             progress.total
         );
         println!(
@@ -1939,7 +1973,7 @@ pub fn create_snapshot(
     } else {
         println!("\nStats: {}", progress.total);
     }
-    if total_count > 0 {
+    if progress.skip_count > 0 {
         println!(
             "Skipped downloading {} packages totalling {}",
             progress.skip_count,
@@ -1960,7 +1994,7 @@ pub fn create_snapshot(
         // acting on this mirror away, and the rename is atomic for a diff reading alongside.
         // Waiting for the exclusive one would also wait for long shared holders, like a medium
         // sync of another mirror on this pool, and fail the run after all of its fetching.
-        let locked = config.pool.lock_shared()?;
+        let locked = pool.lock_shared()?;
         let final_path = format!("{snapshot}");
 
         // Reserve the snapshot name before the rename: if a concurrent `mirror snapshot name`
@@ -2012,7 +2046,7 @@ pub fn create_snapshot(
         remove_stale_tmp_trees(&symlink_mirror_dir);
 
         // empty by now, every download is either in the pool or removed again
-        let _ = std::fs::remove_dir(&config.download_dir);
+        let _ = std::fs::remove_dir(&download_dir);
     }
 
     Ok(())
@@ -2303,6 +2337,25 @@ fn collect_snapshot_packages(
     Ok(packages)
 }
 
+fn validate_snapshot_format(
+    snapshot: &Snapshot,
+    snapshot_dir: &Path,
+    repository_type: RepositoryType,
+) -> Result<(), Error> {
+    let has_apt_metadata = snapshot_dir.join("dists").is_dir();
+    let has_rpm_metadata = snapshot_dir.join("repodata/repomd.xml").is_file();
+    let matches = match repository_type {
+        RepositoryType::Apt => has_apt_metadata && !has_rpm_metadata,
+        RepositoryType::RpmMd => has_rpm_metadata && !has_apt_metadata,
+    };
+    if (has_apt_metadata || has_rpm_metadata) && !matches {
+        bail!(
+            "snapshot '{snapshot}' does not match configured repository type '{repository_type}'"
+        );
+    }
+    Ok(())
+}
+
 /// Diff two package -> version(s) maps into added/removed/changed lists, each sorted by name
 /// (inherited from the `BTreeMap` iteration order).
 fn diff_package_maps(
@@ -2364,10 +2417,20 @@ pub fn diff_snapshot_packages(
         if !dir.is_dir() {
             bail!("snapshot '{snap}' does not exist");
         }
+        validate_snapshot_format(snap, dir, config.repository_type)?;
     }
 
-    let old = collect_snapshot_packages(&snapshot_dir, source)?;
-    let new = collect_snapshot_packages(&other_dir, source)?;
+    let (old, new) = if config.repository_type == RepositoryType::RpmMd {
+        (
+            rpm::collect_packages(&snapshot_dir, source)?,
+            rpm::collect_packages(&other_dir, source)?,
+        )
+    } else {
+        (
+            collect_snapshot_packages(&snapshot_dir, source)?,
+            collect_snapshot_packages(&other_dir, source)?,
+        )
+    };
     Ok(diff_package_maps(&old, &new))
 }
 
