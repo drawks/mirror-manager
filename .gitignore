@@ -8,5 +8,4 @@
 /docs/config/*/config.rst
 /docs/output
 /proxmox-offline-mirror-[0-9]*/
-Cargo.lock
 target

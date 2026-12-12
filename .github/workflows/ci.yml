@@ -22,7 +22,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: target
-          key: cargo-trixie-${{ hashFiles('Cargo.toml') }}
+          key: cargo-trixie-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
           restore-keys: cargo-trixie-
 
       - name: Install native build dependencies
