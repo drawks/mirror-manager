@@ -429,7 +429,7 @@ subtest "RPM-MD repositories" => sub {
         [{
             name => 'demo:x86_64',
             'old-versions' => ['1.0-1'],
-            'new-versions' => ['1.1-1'],
+            'new-versions' => ['1.0-1', '1.1-1'],
         }],
         "RPM package diff reports an EVR change",
     );
