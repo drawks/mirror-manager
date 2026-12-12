@@ -12,7 +12,7 @@ permissions:
 jobs:
   cargo-test-and-build:
     runs-on: ubuntu-latest
-    container: rust:1-trixie
+    container: rust:1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2
     outputs:
       release: ${{ steps.version.outputs.release }}
     steps:
@@ -143,7 +143,7 @@ jobs:
   integration-test:
     needs: cargo-test-and-build
     runs-on: ubuntu-latest
-    container: debian:trixie-slim
+    container: debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
