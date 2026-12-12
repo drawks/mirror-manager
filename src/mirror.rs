@@ -865,6 +865,8 @@ pub fn init(config: &MirrorConfig) -> Result<(), Error> {
 pub fn validate_config(config: &MirrorConfig) -> Result<(), Error> {
     if config.repository_type == RepositoryType::RpmMd {
         rpm::validate_config(config)?;
+    } else if config.key_path.is_none() {
+        bail!("APT mirrors require 'key-path'");
     }
     Ok(())
 }
