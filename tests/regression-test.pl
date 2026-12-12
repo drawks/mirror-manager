@@ -584,7 +584,7 @@ subtest "RPM-MD repositories" => sub {
         . " --repository 'http://127.0.0.1:$port/rpm-bad-package'"
         . " --key-path '$rpm_key'"
         . " --architectures x86_64"
-        . " --base-dir '$rpm_base'"
+        . " --base-dir '$testdir/rpm-bad-package-data'"
         . " --verify-mode full"
         . " --sync false");
     pom_fails(
