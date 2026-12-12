@@ -98,7 +98,7 @@ pub struct WeakCryptoConfig {
 )]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Updater)]
 #[serde(rename_all = "kebab-case")]
-/// Repository metadata format.
+/// Repository metadata format. Older configuration entries default to APT.
 pub enum RepositoryType {
     /// Debian/APT repository with a sources.list definition.
     #[default]
@@ -136,8 +136,6 @@ impl std::str::FromStr for RepositoryType {
         "repository-type": {
             type: RepositoryType,
             optional: true,
-            default: "apt",
-            description: "Metadata format for the repository. Older entries default to APT.",
         },
         repository: {
             type: String,

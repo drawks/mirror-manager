@@ -13,7 +13,6 @@ use proxmox_http::{HttpClient, ProxyConfig};
 use proxmox_schema::{ApiType, Schema};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
-use serde_json::Value;
 
 use crate::config::{MirrorConfig, WeakCryptoConfig};
 use crate::helpers::{self, http};
@@ -409,7 +408,8 @@ fn request(
     if !status.is_success() {
         bail!("GET '{uri}' returned HTTP status {status}");
     }
-    Ok(Box::new(response.into_body()))
+    let reader: Box<dyn Read> = response.into_body();
+    Ok(reader)
 }
 
 fn fetch_bytes(
@@ -457,7 +457,8 @@ fn fetch_signature(
     if !response.status().is_success() {
         bail!("GET '{uri}' returned HTTP status {}", response.status());
     }
-    let mut reader = response.into_body().take(1024 * 1024 + 1);
+    let reader: Box<dyn Read> = response.into_body();
+    let mut reader = reader.take(1024 * 1024 + 1);
     let mut signature = Vec::new();
     reader.read_to_end(&mut signature)?;
     if signature.len() > 1024 * 1024 {
