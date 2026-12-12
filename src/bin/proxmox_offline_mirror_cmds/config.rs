@@ -11,10 +11,12 @@ use proxmox_router::cli::{
     default_table_format_options, format_and_print_result_full, get_output_format,
 };
 use proxmox_schema::{ApiType, ArraySchema, ReturnType, api, param_bail};
+use proxmox_section_config::SectionConfigData;
 
 use proxmox_offline_mirror::config::{
     DeletableMirrorProperty, MediaConfig, MediaConfigUpdater, MirrorConfig, MirrorConfigUpdater,
 };
+use proxmox_offline_mirror::medium;
 use proxmox_offline_mirror::mirror;
 use proxmox_offline_mirror::snapshot_name;
 use proxmox_offline_mirror::types::{MEDIA_ID_SCHEMA, MIRROR_ID_SCHEMA};
@@ -63,6 +65,17 @@ pub const SHOW_MEDIUM_RETURN_TYPE: ReturnType = ReturnType {
     schema: &MediaConfig::API_SCHEMA,
     optional: true,
 };
+
+fn validate_medium_mirrors(data: &MediaConfig, config: &SectionConfigData) -> Result<(), Error> {
+    let mirrors: Vec<MirrorConfig> = config.convert_to_typed_array("mirror")?;
+    for mirror in mirrors
+        .iter()
+        .filter(|mirror| data.mirrors.contains(&mirror.id))
+    {
+        medium::validate_mirror(mirror)?;
+    }
+    Ok(())
+}
 
 #[api(
     input: {
@@ -594,6 +607,7 @@ async fn add_medium(data: MediaConfig, _param: Value) -> Result<Value, Error> {
 
     // TODO check mountpoint and mirrors exist?
 
+    validate_medium_mirrors(&data, &section_config)?;
     section_config.set_data(&data.id, "medium", &data)?;
     proxmox_offline_mirror::config::save_config(&config, &section_config)?;
 
@@ -682,6 +696,7 @@ pub fn update_medium(update: MediaConfigUpdater, id: String) -> Result<(), Error
         data.verify_mode = verify_mode
     }
 
+    validate_medium_mirrors(&data, &config)?;
     config.set_data(&id, "medium", &data)?;
     proxmox_offline_mirror::config::save_config(&config_file, &config)?;
 

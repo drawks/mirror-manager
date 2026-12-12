@@ -385,6 +385,41 @@ subtest "RPM-MD repositories" => sub {
         . " --base-dir '$rpm_base'"
         . " --verify-mode full"
         . " --sync false");
+
+    my $medium_dir = "$testdir/rpm-medium";
+    mkdir($medium_dir) or die "mkdir $medium_dir: $!\n";
+    my $apt_only = qr/Offline media support APT mirrors only.*rpm-test/;
+    pom_fails(
+        "config media add --id rpm-medium --mirrors test-mirror --mirrors rpm-test"
+            . " --mountpoint '$medium_dir' --sync false --verify-mode size",
+        "a medium cannot be created with an RPM mirror",
+        $apt_only,
+    );
+    pom_ok("config media add --id rpm-medium --mirrors test-mirror"
+        . " --mountpoint '$medium_dir' --sync false --verify-mode size");
+    pom_fails(
+        "config media update --id rpm-medium --mirrors test-mirror --mirrors rpm-test",
+        "a medium cannot be updated with an RPM mirror",
+        $apt_only,
+    );
+    unlike(pom_ok("config media show --id rpm-medium"), qr/rpm-test/, "failed update is not saved");
+
+    pom_ok("config mirror add --id medium-transition --repository '$repo' --key-path '$key'"
+        . " --architectures amd64 --base-dir '$rpm_base' --sync false --verify-mode size");
+    pom_ok("config media update --id rpm-medium --mirrors test-mirror --mirrors medium-transition");
+    pom_ok("config mirror update --id medium-transition --repository-type rpm-md"
+        . " --repository '$rpm_repo'");
+    pom_fails(
+        "medium sync rpm-medium",
+        "sync rejects a mirror changed to RPM after medium configuration",
+        qr/Offline media support APT mirrors only.*medium-transition/,
+    );
+    ok(!-e "$medium_dir/.mirror-state", "rejected sync does not write medium state");
+    ok(!-e "$medium_dir/test-mirror", "rejected sync does not copy earlier APT mirrors");
+    pom_ok("config media update --id rpm-medium --mirrors test-mirror");
+    pom_ok("config media remove --id rpm-medium --remove-data true");
+    pom_ok("config mirror remove --id medium-transition --remove-data true");
+
     $out = pom_ok("mirror snapshot create rpm-test --max-downloads 4");
     like($out, qr/Verified repomd\.xml signature/, "signed repomd metadata verified");
     like($out, qr/Downloading 2 RPM package\(s\)/, "selected x86_64 and noarch payloads");

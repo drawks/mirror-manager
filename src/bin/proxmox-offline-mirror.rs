@@ -653,7 +653,9 @@ fn action_add_medium(config: &SectionConfigData) -> Result<MediaConfig, Error> {
     let mirrors: Vec<MirrorConfig> = config.convert_to_typed_array("mirror")?;
     let mut available_mirrors: Vec<String> = Vec::new();
     for mirror_config in mirrors {
-        available_mirrors.push(mirror_config.id);
+        if mirror_config.repository_type == RepositoryType::Apt {
+            available_mirrors.push(mirror_config.id);
+        }
     }
 
     let mut selected_mirrors: Vec<String> = Vec::new();
