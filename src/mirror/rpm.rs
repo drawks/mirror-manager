@@ -444,7 +444,8 @@ fn fetch_signature(
     auth: Option<&str>,
 ) -> Result<Option<Vec<u8>>, Error> {
     let proxy = ProxyConfig::from_proxy_env()?;
-    let client = http::repository_client(proxy, None, config.request_timeout);
+    let client = http::repository_client(proxy, None, config.request_timeout)
+        .with_http_status_as_error(false);
     let headers = auth.map(|auth| {
         let mut headers = HashMap::new();
         headers.insert("Authorization".to_string(), auth.to_string());

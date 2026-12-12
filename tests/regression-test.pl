@@ -371,6 +371,7 @@ subtest "RPM-MD repositories" => sub {
             . " --repository '$rpm_repo'"
             . " --architectures x86_64"
             . " --base-dir '$rpm_base'"
+            . " --verify-mode full"
             . " --sync false",
         "signed RPM-MD mirrors require a key or explicit unsigned opt-in",
         qr/require 'key-path'/,
