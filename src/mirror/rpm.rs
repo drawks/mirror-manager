@@ -1026,8 +1026,8 @@ mod tests {
         let config = mirror_config(false);
         let mut progress = MirrorProgress {
             warnings: Vec::new(),
-            dry_run: Progress::new(),
-            total: Progress::new(),
+            dry_run: crate::Progress::new(),
+            total: crate::Progress::new(),
             skip_count: 0,
             skip_bytes: 0,
         };
