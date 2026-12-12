@@ -1,0 +1,127 @@
+name: CI and staged releases
+
+on:
+  push:
+    branches: ['**']
+    tags: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    container: rust:1-trixie
+    outputs:
+      release: ${{ steps.version.outputs.release }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install build and test dependencies
+        shell: bash
+        run: |
+          set -euxo pipefail
+          curl -fsSL https://enterprise.proxmox.com/debian/proxmox-archive-keyring-trixie.gpg -o /usr/share/keyrings/proxmox-archive-keyring.gpg
+          echo '136673be77aba35dcce385b28737689ad64fd785a797e57897589aed08db6e45  /usr/share/keyrings/proxmox-archive-keyring.gpg' | sha256sum -c -
+          cat > /etc/apt/sources.list.d/proxmox.sources <<'EOF'
+          Types: deb
+          URIs: http://download.proxmox.com/debian/devel
+          Suites: trixie
+          Components: main
+          Signed-By: /usr/share/keyrings/proxmox-archive-keyring.gpg
+
+          Types: deb
+          URIs: http://download.proxmox.com/debian/pve
+          Suites: trixie
+          Components: pve-no-subscription
+          Signed-By: /usr/share/keyrings/proxmox-archive-keyring.gpg
+          EOF
+          apt-get update
+          # Rust comes from the container; Debian's Trixie rustc is older than 1.90.
+          mkdir -p /tmp/build-deps/debian
+          grep -F 'rustc:native (>= 1.90)' debian/control
+          sed 's/rustc:native (>= 1.90)/rustc:native/' debian/control > /tmp/build-deps/debian/control
+          DEBIAN_FRONTEND=noninteractive apt-get build-dep -y --no-install-recommends /tmp/build-deps
+          rustc --version
+          cargo --version
+
+      - name: Check release tag
+        id: version
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          echo 'release=false' >> "$GITHUB_OUTPUT"
+          if [[ "$REF_TYPE" == tag && "$REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+            if [[ "$REF_NAME" != "v$version" ]]; then
+              echo "Tag $REF_NAME does not match Cargo.toml version $version" >&2
+              exit 1
+            fi
+            echo 'release=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run tests
+        shell: bash
+        run: |
+          set -euxo pipefail
+          useradd --create-home --user-group ci
+          chown -R ci:ci "$GITHUB_WORKSPACE" "$CARGO_HOME" "$RUSTUP_HOME"
+          runuser -u ci -- env PATH="$PATH" CARGO_HOME="$CARGO_HOME" RUSTUP_HOME="$RUSTUP_HOME" make test
+
+      - name: Build and package release binaries
+        if: steps.version.outputs.release == 'true'
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euxo pipefail
+          cargo build --release --bin proxmox-offline-mirror --bin proxmox-offline-mirror-helper
+          mkdir -p dist/package
+          cp target/release/proxmox-offline-mirror target/release/proxmox-offline-mirror-helper dist/package/
+          {
+            echo "Built for Debian 13 (Trixie), Linux x86_64; dynamically linked."
+            echo "Compatible runtime libraries are required. These binaries do not replace the Debian packages."
+            rustc --version
+            ldd target/release/proxmox-offline-mirror
+            ldd target/release/proxmox-offline-mirror-helper
+          } > dist/package/BUILD-INFO.txt
+          tar -C dist/package -czf "dist/proxmox-offline-mirror-${RELEASE_TAG}-linux-x86_64.tar.gz" .
+          cd dist
+          sha256sum "proxmox-offline-mirror-${RELEASE_TAG}-linux-x86_64.tar.gz" > SHA256SUMS
+
+      - name: Upload release artifacts
+        if: steps.version.outputs.release == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: linux-x86_64-release
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+  stage-release:
+    needs: test-and-build
+    if: needs.test-and-build.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: linux-x86_64-release
+          path: dist
+      - name: Verify and stage draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c SHA256SUMS)
+          gh release create "$RELEASE_TAG" dist/*.tar.gz dist/SHA256SUMS \
+            --verify-tag --draft --title "$RELEASE_TAG" --generate-notes
