@@ -399,6 +399,61 @@ subtest "RPM-MD repositories" => sub {
         "unconfigured architecture is excluded",
     );
 
+    # Stall the second download so the first must already be linked before the run finishes.
+    my $interrupt_base = "$testdir/rpm-interrupt-data";
+    my $interrupt_dir = "$interrupt_base/rpm-interrupt";
+    my $blocked = "$testdir/fixture/repo/rpm/Packages/demo-1.0-1.x86_64.rpm";
+    rename($blocked, "$blocked.saved") or die "rename: $!\n";
+    POSIX::mkfifo($blocked, 0644) or die "mkfifo: $!\n";
+    pom_ok("config mirror add"
+        . " --id rpm-interrupt"
+        . " --repository-type rpm-md"
+        . " --repository '$rpm_repo'"
+        . " --key-path '$rpm_key'"
+        . " --architectures x86_64"
+        . " --base-dir '$interrupt_base'"
+        . " --verify-mode full"
+        . " --sync false");
+    my $creator = fork();
+    die "fork: $!\n" unless defined $creator;
+    if ($creator == 0) {
+        open(STDOUT, '>', "$testdir/rpm-interrupt.log") or POSIX::_exit(1);
+        open(STDERR, '>&', \*STDOUT) or POSIX::_exit(1);
+        exec($pom_bin, 'mirror', 'snapshot', 'create', 'rpm-interrupt', '--max-downloads', '1')
+            or POSIX::_exit(127);
+    }
+    my @partial;
+    for (1 .. 250) {
+        @partial = glob("$interrupt_dir/*.tmp/Packages/common-1.0-1.noarch.rpm");
+        last if @partial;
+        Time::HiRes::sleep(0.02);
+    }
+    ok(@partial == 1, "completed RPM is linked while a later download is pending");
+    my $partial_inode = @partial ? (stat($partial[0]))[1] : undef;
+    Time::HiRes::sleep(0.3);
+    kill('KILL', $creator);
+    waitpid($creator, 0);
+    my $released = 0;
+    for (1 .. 250) {
+        if (sysopen(my $fh, $blocked, POSIX::O_WRONLY | POSIX::O_NONBLOCK)) {
+            close($fh);
+            $released = 1;
+            last;
+        }
+        last if $! != POSIX::ENXIO;
+        Time::HiRes::sleep(0.02);
+    }
+    ok($released, "the later RPM request was stalled");
+    unlink($blocked) or die "unlink: $!\n";
+    rename("$blocked.saved", $blocked) or die "rename: $!\n";
+    $out = pom_ok("mirror snapshot create rpm-interrupt --max-downloads 1");
+    like($out, qr/Downloading 1 RPM package\(s\)/, "retry downloads only the missing RPM");
+    my ($resumed) = pom_ok("mirror snapshot list rpm-interrupt") =~ /^- (\S+)/m;
+    my $resumed_inode = (stat("$interrupt_dir/$resumed/Packages/common-1.0-1.noarch.rpm"))[1];
+    ok($partial_inode && $resumed_inode && $partial_inode == $resumed_inode,
+        "retry reuses the RPM linked before interruption");
+    pom_ok("config mirror remove --id rpm-interrupt --remove-data true");
+
     my $common_inode = (stat("$rpm_dir/$rpm_snap1/Packages/common-1.0-1.noarch.rpm"))[1];
     add_rpm_package('demo', '1.1-1');
     add_rpm_package('brand', '1.0-1');

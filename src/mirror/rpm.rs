@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 
 use anyhow::{Error, bail, format_err};
 use flate2::read::GzDecoder;
@@ -645,17 +645,32 @@ fn download_missing(
     let next = AtomicUsize::new(0);
     let workers = max_downloads.clamp(1, 4).min(count);
     let (tx, rx) = mpsc::channel();
-    let mut results = Vec::with_capacity(count);
-    std::thread::scope(|scope| {
+    let (token_tx, token_rx) = mpsc::sync_channel::<()>(workers);
+    for _ in 0..workers {
+        token_tx.send(())?;
+    }
+    let tokens = Mutex::new(token_rx);
+    let pool = pool(config)?;
+    let mut failure = None;
+    std::thread::scope(|scope| -> Result<(), Error> {
+        let token_tx = token_tx;
         for _ in 0..workers {
             let tx = tx.clone();
             let next = &next;
+            let tokens = &tokens;
             scope.spawn(move || {
                 loop {
                     let index = next.fetch_add(1, Ordering::Relaxed);
                     let Some(package) = packages.get(index) else {
                         break;
                     };
+                    let token = match tokens.lock() {
+                        Ok(tokens) => tokens.recv(),
+                        Err(_) => break,
+                    };
+                    if token.is_err() {
+                        break;
+                    }
                     let result = fetch_package(config, auth, baseurl, package, download_dir);
                     if tx.send((index, result)).is_err() {
                         break;
@@ -664,37 +679,37 @@ fn download_missing(
             });
         }
         drop(tx);
-        for result in rx {
-            results.push(result);
-        }
-    });
-
-    let pool = pool(config)?;
-    let mut failures = Vec::new();
-    for (index, result) in results {
-        match result {
-            Ok(file) => {
-                let package = &packages[index];
-                let lock = pool.lock_shared()?;
-                lock.add_verified_file(&file, &package.checksums, config.sync)?;
-                lock.link_file(&package.checksums, &package_path(prefix, &package.href))?;
-                progress.total.update(&FetchResult {
-                    data: Vec::new(),
-                    fetched: package.size,
-                });
+        for (index, result) in rx {
+            match result {
+                Ok(file) => {
+                    let package = &packages[index];
+                    let lock = pool.lock_shared()?;
+                    lock.add_verified_file(&file, &package.checksums, config.sync)?;
+                    lock.link_file(&package.checksums, &package_path(prefix, &package.href))?;
+                    progress.total.update(&FetchResult {
+                        data: Vec::new(),
+                        fetched: package.size,
+                    });
+                }
+                Err(err) if config.ignore_errors => {
+                    let msg = format!(
+                        "Failed to fetch RPM package '{}' - {err}",
+                        packages[index].href
+                    );
+                    eprintln!("{msg}");
+                    progress.warnings.push(msg);
+                }
+                Err(err) => {
+                    if failure.is_none() {
+                        failure = Some((index, err));
+                    }
+                }
             }
-            Err(err) if config.ignore_errors => {
-                let msg = format!(
-                    "Failed to fetch RPM package '{}' - {err}",
-                    packages[index].href
-                );
-                eprintln!("{msg}");
-                progress.warnings.push(msg);
-            }
-            Err(err) => failures.push((index, err)),
+            let _ = token_tx.send(());
         }
-    }
-    if let Some((index, err)) = failures.into_iter().next() {
+        Ok(())
+    })?;
+    if let Some((index, err)) = failure {
         return Err(format_err!(
             "failed to fetch RPM package '{}' - {err}",
             packages[index].href
