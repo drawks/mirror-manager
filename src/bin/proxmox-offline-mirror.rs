@@ -452,7 +452,7 @@ fn action_add_mirror(config: &SectionConfigData) -> Result<Vec<MirrorConfig>, Er
         }
         (
             format!("deb {url}"),
-            key_path,
+            Some(key_path),
             architectures,
             Some(suggested_id),
             skip,
