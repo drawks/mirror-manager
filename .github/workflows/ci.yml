@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 jobs:
-  test-and-build:
+  cargo-test-and-build:
     runs-on: ubuntu-latest
     container: rust:1-trixie
     outputs:
@@ -18,7 +18,14 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - name: Install build and test dependencies
+      - name: Cache Cargo build artifacts
+        uses: actions/cache@v4
+        with:
+          path: target
+          key: cargo-trixie-${{ hashFiles('Cargo.toml') }}
+          restore-keys: cargo-trixie-
+
+      - name: Install Rust build dependencies
         shell: bash
         run: |
           set -euxo pipefail
@@ -38,11 +45,13 @@ jobs:
           Signed-By: /usr/share/keyrings/proxmox-archive-keyring.gpg
           EOF
           apt-get update
-          # Rust comes from the container; Debian's Trixie rustc is older than 1.90.
+          # Cargo uses Debian's packaged crate sources, while rustc/cargo come from the container.
           mkdir -p /tmp/build-deps/debian
           grep -F 'rustc:native (>= 1.90)' debian/control
           sed 's/rustc:native (>= 1.90)/rustc:native/' debian/control > /tmp/build-deps/debian/control
-          DEBIAN_FRONTEND=noninteractive apt-get build-dep -y --no-install-recommends /tmp/build-deps
+          DEBIAN_FRONTEND=noninteractive apt-get build-dep -y --no-install-recommends -P nocheck /tmp/build-deps
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential libbz2-dev libgmp-dev liblzma-dev libssl-dev nettle-dev zlib1g-dev
           rustc --version
           cargo --version
 
@@ -64,36 +73,64 @@ jobs:
             echo 'release=true' >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Run tests
+      - name: Run Rust unit tests
         shell: bash
+        run: cargo test --all-targets
+
+      - name: Build static binaries
+        shell: bash
+        env:
+          BZIP2_STATIC: '1'
+          NETTLE_STATIC: 'yes'
+          OPENSSL_STATIC: '1'
+          PKG_CONFIG_ALL_STATIC: '1'
+          RUSTFLAGS: -C target-feature=+crt-static
         run: |
           set -euxo pipefail
-          useradd --create-home --user-group ci
-          chown -R ci:ci "$GITHUB_WORKSPACE" "$CARGO_HOME" "$RUSTUP_HOME"
-          runuser -u ci -- env PATH="$PATH" CARGO_HOME="$CARGO_HOME" RUSTUP_HOME="$RUSTUP_HOME" make test
+          cargo build --release --bins
+          for binary in \
+            target/release/proxmox-offline-mirror \
+            target/release/proxmox-offline-mirror-helper
+          do
+            if readelf -l "$binary" | grep -q INTERP; then
+              echo "$binary has a dynamic loader" >&2
+              exit 1
+            fi
+            if readelf -d "$binary" 2>&1 | grep -q '(NEEDED)'; then
+              echo "$binary has dynamically linked libraries" >&2
+              exit 1
+            fi
+          done
 
-      - name: Build and package release binaries
+      - name: Upload binaries for integration tests
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tested-binaries
+          path: |
+            target/release/proxmox-offline-mirror
+            target/release/proxmox-offline-mirror-helper
+          if-no-files-found: error
+
+      - name: Package release binaries
         if: steps.version.outputs.release == 'true'
         shell: bash
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euxo pipefail
-          cargo build --release --bin proxmox-offline-mirror --bin proxmox-offline-mirror-helper
           mkdir -p dist/package
           cp target/release/proxmox-offline-mirror target/release/proxmox-offline-mirror-helper dist/package/
           {
-            echo "Built for Debian 13 (Trixie), Linux x86_64; dynamically linked."
-            echo "Compatible runtime libraries are required. These binaries do not replace the Debian packages."
+            echo "Built for Linux x86_64 with static native and Rust libraries."
+            echo "These binaries do not replace the Debian packages."
             rustc --version
-            ldd target/release/proxmox-offline-mirror
-            ldd target/release/proxmox-offline-mirror-helper
+            file dist/package/proxmox-offline-mirror dist/package/proxmox-offline-mirror-helper
           } > dist/package/BUILD-INFO.txt
           tar -C dist/package -czf "dist/proxmox-offline-mirror-${RELEASE_TAG}-linux-x86_64.tar.gz" .
           cd dist
           sha256sum "proxmox-offline-mirror-${RELEASE_TAG}-linux-x86_64.tar.gz" > SHA256SUMS
 
-      - name: Upload release artifacts
+      - name: Upload release package
         if: steps.version.outputs.release == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -103,9 +140,48 @@ jobs:
             dist/SHA256SUMS
           if-no-files-found: error
 
+  integration-test:
+    needs: cargo-test-and-build
+    runs-on: ubuntu-latest
+    container: debian:trixie-slim
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Download tested binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: tested-binaries
+          path: bin
+
+      - name: Install regression test dependencies
+        shell: bash
+        run: |
+          set -euxo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl
+          curl -fsSL https://enterprise.proxmox.com/debian/proxmox-archive-keyring-trixie.gpg \
+            -o /usr/share/keyrings/proxmox-archive-keyring.gpg
+          echo '136673be77aba35dcce385b28737689ad64fd785a797e57897589aed08db6e45  /usr/share/keyrings/proxmox-archive-keyring.gpg' \
+            | sha256sum -c -
+          cat > /etc/apt/sources.list.d/proxmox.sources <<'EOF'
+          Types: deb
+          URIs: http://download.proxmox.com/debian/pve
+          Suites: trixie
+          Components: pve-no-subscription
+          Signed-By: /usr/share/keyrings/proxmox-archive-keyring.gpg
+          EOF
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            binutils coreutils dpkg-dev faketime gzip libjson-perl libpve-common-perl \
+            perl python3 sq tar xz-utils
+
+      - name: Run integration and regression tests
+        run: perl tests/regression-test.pl "$GITHUB_WORKSPACE/bin/proxmox-offline-mirror"
+
   stage-release:
-    needs: test-and-build
-    if: needs.test-and-build.outputs.release == 'true'
+    needs: [cargo-test-and-build, integration-test]
+    if: needs.cargo-test-and-build.outputs.release == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
