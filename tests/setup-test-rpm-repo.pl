@@ -106,8 +106,8 @@ sub generate_repository() {
         . qq{    <checksum type="sha256">} . sha256_hex($compressed) . qq{</checksum>\n}
         . qq{    <open-checksum type="sha256">} . sha256_hex($primary) . qq{</open-checksum>\n}
         . qq{    <location href="repodata/primary.xml.gz"/>\n}
-        . qq{    <size package="} . length($compressed) . qq{"/>\n}
-        . qq{    <open-size package="} . length($primary) . qq{"/>\n}
+        . qq{    <size>} . length($compressed) . qq{</size>\n}
+        . qq{    <open-size>} . length($primary) . qq{</open-size>\n}
         . qq{  </data>\n}
         . qq{</repomd>\n};
     my $repomd_path = "$repo_dir/repodata/repomd.xml";

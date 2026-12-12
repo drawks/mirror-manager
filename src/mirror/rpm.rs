@@ -137,15 +137,8 @@ fn parse_repomd(data: &[u8]) -> Result<Vec<Metadata>, Error> {
                         }
                     }
                     "size" | "open-size" => {
-                        if let Some(current) = current.as_mut() {
-                            let value = attribute(&event, b"package", &reader)?;
-                            let size = value.map(|value| value.parse::<usize>()).transpose()?;
-                            if name == "size" {
-                                current.size = size;
-                            } else {
-                                current.open_size = size;
-                            }
-                        }
+                        field = Some((name, String::new()));
+                        text.clear();
                     }
                     _ => {}
                 }
@@ -156,17 +149,6 @@ fn parse_repomd(data: &[u8]) -> Result<Vec<Metadata>, Error> {
                     "location" => {
                         if let Some(current) = current.as_mut() {
                             current.href = attribute(&event, b"href", &reader)?;
-                        }
-                    }
-                    "size" | "open-size" => {
-                        if let Some(current) = current.as_mut() {
-                            let value = attribute(&event, b"package", &reader)?;
-                            let size = value.map(|value| value.parse::<usize>()).transpose()?;
-                            if name == "size" {
-                                current.size = size;
-                            } else {
-                                current.open_size = size;
-                            }
                         }
                     }
                     _ => {}
@@ -180,12 +162,17 @@ fn parse_repomd(data: &[u8]) -> Result<Vec<Metadata>, Error> {
                 if let Some((field_name, algorithm)) = field.as_ref()
                     && name == *field_name
                 {
-                    let checksum = Some(parse_checksum(algorithm, &text)?);
                     if let Some(current) = current.as_mut() {
-                        if field_name == "checksum" {
-                            current.checksum = checksum;
-                        } else {
-                            current.open_checksum = checksum;
+                        match field_name.as_str() {
+                            "checksum" => {
+                                current.checksum = Some(parse_checksum(algorithm, &text)?)
+                            }
+                            "open-checksum" => {
+                                current.open_checksum = Some(parse_checksum(algorithm, &text)?)
+                            }
+                            "size" => current.size = Some(text.trim().parse()?),
+                            "open-size" => current.open_size = Some(text.trim().parse()?),
+                            _ => unreachable!(),
                         }
                     }
                     field = None;
@@ -949,7 +936,7 @@ mod tests {
     #[test]
     fn parse_repomd_reads_primary_reference_and_checksums() {
         let xml = format!(
-            r#"<repomd><data type="primary"><checksum type="sha256">{}</checksum><open-checksum type="sha256">{}</open-checksum><location href="repodata/primary.xml.gz"/><size package="12"/><open-size package="34"/></data></repomd>"#,
+            r#"<repomd><data type="primary"><checksum type="sha256">{}</checksum><open-checksum type="sha256">{}</open-checksum><location href="repodata/primary.xml.gz"/><size>12</size><open-size>34</open-size></data></repomd>"#,
             checksums(b"compressed"),
             checksums(b"plain")
         );
@@ -961,6 +948,21 @@ mod tests {
         );
         assert_eq!(parsed[0].size, Some(12));
         assert_eq!(parsed[0].open_size, Some(34));
+    }
+
+    #[test]
+    fn parse_repomd_rejects_invalid_sizes_and_allows_missing_sizes() {
+        let entry = format!(
+            r#"<repomd><data type="primary"><checksum type="sha256">{}</checksum><location href="repodata/primary.xml.gz"/>{{}}</data></repomd>"#,
+            checksums(b"compressed")
+        );
+        let xml = entry.replace("{}", "");
+        let parsed = parse_repomd(xml.as_bytes()).unwrap();
+        assert_eq!(parsed[0].size, None);
+        assert_eq!(parsed[0].open_size, None);
+        for size in ["<size>invalid</size>", "<open-size>-1</open-size>"] {
+            assert!(parse_repomd(entry.replace("{}", size).as_bytes()).is_err());
+        }
     }
 
     #[test]
