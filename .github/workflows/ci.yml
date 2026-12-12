@@ -32,7 +32,7 @@ jobs:
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             build-essential clang libclang-dev llvm-dev pkg-config \
-            libbz2-dev libgmp-dev liblzma-dev libssl-dev nettle-dev zlib1g-dev
+            libbz2-dev libgmp-dev liblzma-dev libssl-dev libsystemd-dev nettle-dev zlib1g-dev
           rustc --version
           cargo --version
 
