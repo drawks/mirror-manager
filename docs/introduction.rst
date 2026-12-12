@@ -4,12 +4,10 @@ Introduction
 What is Proxmox Offline Mirror?
 -------------------------------
 
-With the Proxmox Offline Mirror tool, you can manage a local apt mirror for all package updates for
-Proxmox and Debian projects. From this local apt mirror you can create an external medium, for
-example a USB flash drive or a local network share, to update systems which cannot access the
-package repositories directly via the internet.  Such systems might be restricted by policies to
-access the public internet or are completely air-gapped.  Finally, you can also manage subscriptions
-for such restricted hosts.
+With the Proxmox Offline Mirror tool, you can manage local snapshots of APT and RPM-MD package
+repositories. The ``medium`` commands and offline helper support APT repositories; RPM-MD snapshots
+can be consumed from their mirror directory or a separately served path using DNF/YUM configuration.
+The tool can also manage Proxmox subscriptions for restricted hosts.
 
 This tool consists of two binaries:
 

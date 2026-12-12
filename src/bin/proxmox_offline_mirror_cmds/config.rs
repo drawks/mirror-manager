@@ -268,6 +268,11 @@ pub fn update_mirror(
     for property in delete.unwrap_or_default() {
         // Which of the two was meant cannot be told, so refuse rather than silently pick one.
         let also_set = match property {
+            DeletableMirrorProperty::RepositoryType => update.repository_type.is_some(),
+            DeletableMirrorProperty::KeyPath => update.key_path.is_some(),
+            DeletableMirrorProperty::AllowUnsignedMetadata => {
+                update.allow_unsigned_metadata.is_some()
+            }
             DeletableMirrorProperty::UseSubscription => update.use_subscription.is_some(),
             DeletableMirrorProperty::IgnoreErrors => update.ignore_errors.is_some(),
             DeletableMirrorProperty::SkipPackages => update.skip.skip_packages.is_some(),
@@ -282,6 +287,9 @@ pub fn update_mirror(
             bail!("cannot set and delete {name} in the same update");
         }
         match property {
+            DeletableMirrorProperty::RepositoryType => data.repository_type = Default::default(),
+            DeletableMirrorProperty::KeyPath => data.key_path = None,
+            DeletableMirrorProperty::AllowUnsignedMetadata => data.allow_unsigned_metadata = false,
             DeletableMirrorProperty::UseSubscription => data.use_subscription = None,
             DeletableMirrorProperty::IgnoreErrors => data.ignore_errors = false,
             DeletableMirrorProperty::SkipPackages => data.skip.skip_packages = None,
@@ -294,7 +302,13 @@ pub fn update_mirror(
     }
 
     if let Some(key_path) = update.key_path {
-        data.key_path = key_path
+        data.key_path = Some(key_path)
+    }
+    if let Some(repository_type) = update.repository_type {
+        data.repository_type = repository_type
+    }
+    if let Some(allow_unsigned_metadata) = update.allow_unsigned_metadata {
+        data.allow_unsigned_metadata = allow_unsigned_metadata
     }
     if let Some(repository) = update.repository {
         data.repository = repository
@@ -385,6 +399,7 @@ pub fn update_mirror(
     // Change the symlink before storing the configuration, and undo that if storing fails. The
     // other order leaves the old symlink behind whenever changing it fails, under a name the
     // stored configuration no longer maintains, where nothing updates it any more.
+    mirror::validate_config(&data)?;
     config.set_data(&id, "mirror", &data)?;
     let change = if symlink_change {
         change_latest_symlink(&old_config, old_name.as_deref(), new_name.as_deref())?

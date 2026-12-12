@@ -112,6 +112,20 @@ sub add_package($name, $version) {
     );
 }
 
+sub add_rpm_package($name, $version) {
+    run_command(
+        [
+            'perl',
+            "$script_dir/setup-test-rpm-repo.pl",
+            "$testdir/fixture",
+            '--add-package',
+            $name,
+            $version,
+        ],
+        quiet => 1,
+    );
+}
+
 my $http_pid;
 
 sub stop_http_server () {
@@ -133,6 +147,7 @@ END {
 $SIG{INT} = $SIG{TERM} = sub { exit 1 };
 
 run_command(['perl', "$script_dir/setup-test-repo.pl", "$testdir/fixture"], quiet => 1);
+run_command(['perl', "$script_dir/setup-test-rpm-repo.pl", "$testdir/fixture"], quiet => 1);
 
 my $http_log = "$testdir/http-server.log";
 
@@ -173,6 +188,7 @@ my $config = "$testdir/pom.cfg";
 my $base = "$testdir/mirror-data";
 my $key = "$testdir/fixture/keys/test-key.pub";
 my $repo = "deb http://127.0.0.1:$port testing main";
+my $rpm_repo = "http://127.0.0.1:$port/rpm";
 my $mirror_dir = "$base/test-mirror";
 
 $ENV{PROXMOX_OFFLINE_MIRROR_CONFIG} = $config;
@@ -341,6 +357,145 @@ subtest "signature verification rejects wrong key" => sub {
     like($out, qr/^Success$/m, "a keyring with the signing key verifies");
     unlike($out, qr/Missing key|errors:/, "without reporting the keys that did not sign");
     pom_ok("config mirror remove --id keyring-mirror --remove-data true");
+};
+
+subtest "RPM-MD repositories" => sub {
+    my $rpm_key = "$testdir/fixture/keys/test-key.pub";
+    my $rpm_base = "$testdir/rpm-mirror-data";
+    my $rpm_dir = "$rpm_base/rpm-test";
+
+    pom_fails(
+        "config mirror add"
+            . " --id rpm-missing-key"
+            . " --repository-type rpm-md"
+            . " --repository '$rpm_repo'"
+            . " --architectures x86_64"
+            . " --base-dir '$rpm_base'"
+            . " --sync false",
+        "signed RPM-MD mirrors require a key or explicit unsigned opt-in",
+        qr/require 'key-path'/,
+    );
+
+    pom_ok("config mirror add"
+        . " --id rpm-test"
+        . " --repository-type rpm-md"
+        . " --repository '$rpm_repo'"
+        . " --key-path '$rpm_key'"
+        . " --architectures x86_64"
+        . " --base-dir '$rpm_base'"
+        . " --verify-mode full"
+        . " --sync false");
+    $out = pom_ok("mirror snapshot create rpm-test --max-downloads 4");
+    like($out, qr/Verified repomd\.xml signature/, "signed repomd metadata verified");
+    like($out, qr/Downloading 2 RPM package\(s\)/, "selected x86_64 and noarch payloads");
+    my ($rpm_snap1) = pom_ok("mirror snapshot list rpm-test") =~ /^- (\S+)/m;
+    like($rpm_snap1 // '', qr/T/, "RPM-MD snapshot created");
+    ok(-f "$rpm_dir/$rpm_snap1/repodata/repomd.xml", "repomd.xml is snapshotted");
+    ok(-f "$rpm_dir/$rpm_snap1/repodata/repomd.xml.asc", "signature is snapshotted");
+    ok(-f "$rpm_dir/$rpm_snap1/Packages/demo-1.0-1.x86_64.rpm", "selected RPM is snapshotted");
+    ok(-f "$rpm_dir/$rpm_snap1/Packages/common-1.0-1.noarch.rpm", "noarch RPM is snapshotted");
+    ok(
+        !-e "$rpm_dir/$rpm_snap1/Packages/foreign-1.0-1.aarch64.rpm",
+        "unconfigured architecture is excluded",
+    );
+
+    my $common_inode = (stat("$rpm_dir/$rpm_snap1/Packages/common-1.0-1.noarch.rpm"))[1];
+    add_rpm_package('demo', '1.1-1');
+    add_rpm_package('brand', '1.0-1');
+    advance_time();
+    $out = pom_ok("mirror snapshot create rpm-test --dry-run");
+    like($out, qr/\(dry-run\) GET missing/, "dry run reports uncached RPM packages");
+    advance_time();
+    pom_ok("mirror snapshot create rpm-test");
+    my @rpm_snaps = pom_ok("mirror snapshot list rpm-test") =~ /^- (\S+)/mg;
+    my $rpm_snap2 = $rpm_snaps[-1];
+    ok(
+        (stat("$rpm_dir/$rpm_snap2/Packages/common-1.0-1.noarch.rpm"))[1] == $common_inode,
+        "unchanged noarch RPM is reused from the pool",
+    );
+
+    my $diff = pom_json("mirror snapshot diff rpm-test '$rpm_snap1' '$rpm_snap2' --packages");
+    is_deeply(
+        $diff->{binary}->{added},
+        [{
+            name => 'brand:x86_64',
+            'old-versions' => [],
+            'new-versions' => ['1.0-1'],
+        }],
+        "RPM package diff reports a newly added package",
+    );
+    is_deeply(
+        $diff->{binary}->{changed},
+        [{
+            name => 'demo:x86_64',
+            'old-versions' => ['1.0-1'],
+            'new-versions' => ['1.1-1'],
+        }],
+        "RPM package diff reports an EVR change",
+    );
+
+    pom_ok("config mirror add"
+        . " --id rpm-unsigned-rejected"
+        . " --repository-type rpm-md"
+        . " --repository 'http://127.0.0.1:$port/rpm-unsigned'"
+        . " --key-path '$rpm_key'"
+        . " --architectures x86_64"
+        . " --base-dir '$rpm_base'"
+        . " --verify-mode full"
+        . " --sync false");
+    pom_fails(
+        "mirror snapshot create rpm-unsigned-rejected",
+        "unsigned RPM-MD metadata is rejected by default",
+        qr/has no repomd\.xml\.asc signature/,
+    );
+    pom_ok("config mirror remove --id rpm-unsigned-rejected --remove-data true");
+
+    pom_ok("config mirror add"
+        . " --id rpm-unsigned"
+        . " --repository-type rpm-md"
+        . " --repository 'http://127.0.0.1:$port/rpm-unsigned'"
+        . " --architectures x86_64"
+        . " --base-dir '$rpm_base'"
+        . " --allow-unsigned-metadata true"
+        . " --verify-mode full"
+        . " --sync false");
+    $out = pom_ok("mirror snapshot create rpm-unsigned --dry-run");
+    like($out, qr/accepting unsigned RPM-MD metadata/, "unsigned metadata requires and honors opt-in");
+    pom_ok("config mirror remove --id rpm-unsigned --remove-data true");
+
+    pom_ok("config mirror add"
+        . " --id rpm-wrong-key"
+        . " --repository-type rpm-md"
+        . " --repository '$rpm_repo'"
+        . " --key-path '$testdir/fixture/keys/test-wrong-key.pub'"
+        . " --architectures x86_64"
+        . " --base-dir '$rpm_base'"
+        . " --verify-mode full"
+        . " --sync false");
+    pom_fails(
+        "mirror snapshot create rpm-wrong-key",
+        "invalid RPM-MD signatures fail",
+        qr/No valid signature found/,
+    );
+    pom_ok("config mirror remove --id rpm-wrong-key --remove-data true");
+
+    pom_ok("config mirror add"
+        . " --id rpm-bad-package"
+        . " --repository-type rpm-md"
+        . " --repository 'http://127.0.0.1:$port/rpm-bad-package'"
+        . " --key-path '$rpm_key'"
+        . " --architectures x86_64"
+        . " --base-dir '$rpm_base'"
+        . " --verify-mode full"
+        . " --sync false");
+    pom_fails(
+        "mirror snapshot create rpm-bad-package",
+        "RPM payload checksum mismatches fail",
+        qr/SHA256 mismatch/,
+    );
+    pom_ok("config mirror remove --id rpm-bad-package --remove-data true");
+
+    pom_ok("config mirror remove --id rpm-test --remove-data true");
 };
 
 subtest "snapshot creation" => sub {

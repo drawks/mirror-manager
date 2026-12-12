@@ -16,7 +16,9 @@ use proxmox_schema::api;
 use proxmox_section_config::SectionConfigData;
 use proxmox_subscription::ProductType;
 
-use proxmox_offline_mirror::config::{MediaConfig, MirrorConfig, SkipConfig, save_config};
+use proxmox_offline_mirror::config::{
+    MediaConfig, MirrorConfig, RepositoryType, SkipConfig, save_config,
+};
 use proxmox_offline_mirror::helpers::tty::{
     read_bool_from_tty, read_selection_from_tty, read_string_from_tty,
 };
@@ -225,7 +227,22 @@ fn action_add_mirror(config: &SectionConfigData) -> Result<Vec<MirrorConfig>, Er
     let mut use_subscription = None;
     let mut extra_repos = Vec::new();
 
-    let guided = read_bool_from_tty("Guided Setup", Some(true))?;
+    let repository_types = &[
+        (RepositoryType::Apt, "APT"),
+        (RepositoryType::RpmMd, "RPM-MD"),
+    ];
+    let repository_type =
+        *read_selection_from_tty("Select repository format", repository_types, Some(0))?;
+    let allow_unsigned_metadata = if repository_type == RepositoryType::RpmMd {
+        read_bool_from_tty(
+            "Allow repositories without signed repomd.xml metadata",
+            Some(false),
+        )?
+    } else {
+        false
+    };
+    let guided =
+        repository_type == RepositoryType::Apt && read_bool_from_tty("Guided Setup", Some(true))?;
     let (repository, key_path, architectures, suggested_id, skip) = if guided {
         let distros = &[
             (Distro::Pve, "Proxmox VE"),
@@ -440,6 +457,31 @@ fn action_add_mirror(config: &SectionConfigData) -> Result<Vec<MirrorConfig>, Er
             Some(suggested_id),
             skip,
         )
+    } else if repository_type == RepositoryType::RpmMd {
+        let baseurl = read_string_from_tty("Enter RPM-MD repository base URL", None)?;
+        let key_path = read_string_from_tty(
+            "Enter repository signing key path ('-' if using unsigned metadata)",
+            Some("-"),
+        )?;
+        let key_path = (key_path != "-").then_some(key_path);
+        if key_path.is_none() && !allow_unsigned_metadata {
+            bail!("RPM-MD mirrors without a key require allowing unsigned metadata");
+        }
+        let architectures = read_string_from_tty(
+            "Enter RPM architectures to mirror (noarch is included automatically)",
+            Some("x86_64"),
+        )?;
+        let architectures: Vec<String> = architectures
+            .split(|c: char| c == ',' || c.is_ascii_whitespace())
+            .filter_map(|value| (!value.is_empty()).then(|| value.to_owned()))
+            .collect();
+        (
+            baseurl,
+            key_path,
+            architectures,
+            None,
+            SkipConfig::default(),
+        )
     } else {
         let repo = read_string_from_tty("Enter repository line in sources.list format", None)?;
         let key_path = read_string_from_tty("Enter (absolute) path to repository key file", None)?;
@@ -467,10 +509,18 @@ fn action_add_mirror(config: &SectionConfigData) -> Result<Vec<MirrorConfig>, Er
             None,
         )?);
 
-        (repo, key_path, architectures, None, SkipConfig::default())
+        (
+            repo,
+            Some(key_path),
+            architectures,
+            None,
+            SkipConfig::default(),
+        )
     };
 
-    if !Path::new(&key_path).exists() {
+    if let Some(key_path) = key_path.as_deref()
+        && !Path::new(key_path).exists()
+    {
         eprintln!(
             "Keyfile '{key_path}' doesn't exist - make sure to install relevant keyring packages or update config to provide correct path!"
         );
@@ -520,8 +570,10 @@ fn action_add_mirror(config: &SectionConfigData) -> Result<Vec<MirrorConfig>, Er
             configs.push(MirrorConfig {
                 id: suggested_id,
                 repository,
+                repository_type: RepositoryType::Apt,
                 architectures: architectures.clone(),
-                key_path,
+                key_path: Some(key_path),
+                allow_unsigned_metadata: false,
                 verify_mode: verify,
                 sync,
                 base_dir: base_dir.clone(),
@@ -539,8 +591,10 @@ fn action_add_mirror(config: &SectionConfigData) -> Result<Vec<MirrorConfig>, Er
     let main_config = MirrorConfig {
         id,
         repository,
+        repository_type,
         architectures,
         key_path,
+        allow_unsigned_metadata,
         verify_mode: verify,
         sync,
         base_dir,

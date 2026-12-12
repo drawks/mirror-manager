@@ -94,12 +94,54 @@ pub struct WeakCryptoConfig {
 }
 
 #[api(
+    type: String,
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Updater)]
+#[serde(rename_all = "kebab-case")]
+/// Repository metadata format.
+pub enum RepositoryType {
+    /// Debian/APT repository with a sources.list definition.
+    #[default]
+    Apt,
+    /// RPM-MD repository.
+    RpmMd,
+}
+
+impl std::fmt::Display for RepositoryType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Apt => "apt",
+            Self::RpmMd => "rpm-md",
+        })
+    }
+}
+
+impl std::str::FromStr for RepositoryType {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "apt" => Ok(Self::Apt),
+            "rpm-md" => Ok(Self::RpmMd),
+            _ => bail!("unknown repository type '{value}' (expected apt or rpm-md)"),
+        }
+    }
+}
+
+#[api(
     properties: {
         id: {
             schema: MIRROR_ID_SCHEMA,
         },
+        "repository-type": {
+            type: RepositoryType,
+            optional: true,
+            default: "apt",
+            description: "Metadata format for the repository. Older entries default to APT.",
+        },
         repository: {
             type: String,
+            description: "APT sources.list line or RPM-MD base URL, according to repository-type.",
         },
         architectures: {
             type: Array,
@@ -113,6 +155,14 @@ pub struct WeakCryptoConfig {
         },
         "key-path": {
             type: String,
+            optional: true,
+            description: "Public key used to verify signed repository metadata.",
+        },
+        "allow-unsigned-metadata": {
+            type: bool,
+            optional: true,
+            default: false,
+            description: "Allow RPM-MD repositories without a repomd.xml signature.",
         },
         "verify-mode": {
             type: String,
@@ -163,14 +213,21 @@ pub struct MirrorConfig {
     #[updater(skip)]
     /// Identifier for this entry.
     pub id: String,
-    /// Single repository definition in sources.list format.
+    /// APT sources.list line or RPM-MD base URL, according to `repository_type`.
     pub repository: String,
+    /// Repository metadata format. Older configuration entries default to APT.
+    #[serde(default)]
+    pub repository_type: RepositoryType,
     /// List of architectures that should be mirrored.
     pub architectures: Vec<String>,
     /// Path to directory containing mirrored repository pool. Can be shared by multiple mirrors.
     pub base_dir: String,
-    /// Path to public key file for verifying repository integrity.
-    pub key_path: String,
+    /// Path to public key file for verifying repository metadata.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_path: Option<String>,
+    /// Allow an RPM-MD repository without a valid repomd.xml signature.
+    #[serde(default)]
+    pub allow_unsigned_metadata: bool,
     /// Verification mode for cached files (none, size, full).
     pub verify_mode: VerifyMode,
     /// Whether to write new files using FSYNC.
@@ -204,6 +261,12 @@ pub struct MirrorConfig {
 #[serde(rename_all = "kebab-case")]
 /// Optional mirror properties `config mirror update` can reset to their default.
 pub enum DeletableMirrorProperty {
+    /// Reset `repository-type` to APT.
+    RepositoryType,
+    /// Remove the repository verification key path.
+    KeyPath,
+    /// Disallow unsigned RPM-MD metadata.
+    AllowUnsignedMetadata,
     /// Reset `use-subscription`.
     UseSubscription,
     /// Reset `ignore-errors`.
